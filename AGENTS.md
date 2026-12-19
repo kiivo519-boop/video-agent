@@ -49,9 +49,10 @@
    и CLIP, если стоит onnxruntime; первый раз качает модель 150 МБ). Потом:
    `python va.py -p P find "man walks toward the camera at night"` (описание пиши по-английски) или фильтры
    `find --person close --motion low --min-len 2`, `find --person none --bright dark`, `find --like кадр.png`.
-   Открой лист `looks/find_*.png` и проверь глазами, что кадр правда тот. Под каждым найденным есть
+   Чёрные кадры и заставки find пропускает сам. Если find пишет, что данных о человеке нет, фильтр `--person`
+   не работает: запусти `doctor`, потом `index` снова. Открой лист `looks/find_*.png` и проверь глазами, что кадр правда тот. Под каждым найденным есть
    `clip add ... --in` с началом сцены.
-   Нет в исходниках, а нужна картинка (фото, арт, обложка): `python va.py -p P commons "storm clouds"` ищет на
+   Нет в исходниках, а нужна картинка (фото, арт, обложка): `python va.py -p P commons "storm clouds"` (1-3 английских слова) ищет на
    Wikimedia Commons только свободные лицензии, `commons get N` сохраняет в `P/assets/` с лицензией рядом и строкой
    в `assets/CREDITS.md`. Картинку, найденную по-другому, запиши: `asset add ФАЙЛ --source URL --license "CC BY 4.0"
    --author ИМЯ`. Перед тем как вставить картинку, покажи человеку, что нашёл и чья она. Картинка ставится как клип:

@@ -21,7 +21,7 @@ import urllib.request
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mts", ".m2ts", ".wmv", ".flv", ".3gp")
 
 CLIP_BASE = os.environ.get("VA_CLIP_URL", "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/")
@@ -90,8 +90,11 @@ class Clip:
         so = ort.SessionOptions()
         so.log_severity_level = 3
         prov = ["CPUExecutionProvider"]
-        self.vis = ort.InferenceSession(os.path.join(d, os.path.basename(CLIP_FILES["vision"])), so, providers=prov)
-        self.txt = ort.InferenceSession(os.path.join(d, os.path.basename(CLIP_FILES["text"])), so, providers=prov)
+        def load(name):            # bytes, so a path with non-ASCII letters can't trip the runtime
+            with open(os.path.join(d, os.path.basename(CLIP_FILES[name])), "rb") as f:
+                return ort.InferenceSession(f.read(), so, providers=prov)
+        self.vis = load("vision")
+        self.txt = load("text")
         self.tok = ClipTokenizer(os.path.join(d, os.path.basename(CLIP_FILES["tok"])))
         self.eot = self.tok.eos
         self.size = 224
@@ -266,34 +269,38 @@ def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True,
     det_fps = 10.0
     step = max(1, int(round(det_fps / sample_fps)))
     person = None
+    person_err = None
     if use_person:
         try:
             import va_fx2
             person = va_fx2.person_mask
-        except Exception:
+            person(np.zeros((64, 64, 3), np.uint8))          # fail now, loudly, not frame by frame
+        except Exception as e:
+            person_err = f"{type(e).__name__}: {e}"
             person = None
-    rows, frames, thumbs = [], [], []
-    shot, shot_starts = 0, [0.0]
-    prev = None
+            log(f"  WARNING: person cutout does not work ({person_err[:200]}). --person filters will be off.")
+    rows, frames, thumbs, stats = [], [], [], []
+    prev = prev_hist = None
     diffs = []
     for i, fr in enumerate(va_video.decode(path, det_fps, W, H, fit="pad")):
         g = va_video.thumb_gray(fr)
+        hsv = cv2.cvtColor(fr, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
         d = float(np.abs(g - prev).mean()) if prev is not None else 0.0
-        if prev is not None and d > 28:
-            shot += 1
-            shot_starts.append(round(i / det_fps, 2))
-            d = 0.0
-        prev = g
+        hd = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA)) if prev_hist is not None else 0.0
+        stats.append({"frame": i, "diff": d if i else 255.0, "hist": hd if i else 1.0,
+                      "luma": float(g.mean()) / 255})
+        prev, prev_hist = g, hist
         diffs.append(d)
         if i % step:
             continue
         t = i / det_fps
-        hsv = cv2.cvtColor(fr, cv2.COLOR_RGB2HSV)
         gray = cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY)
-        row = {"t": round(t, 2), "shot": shot, "luma": float(gray.mean() / 255),
+        row = {"t": round(t, 2), "i": i, "luma": float(gray.mean() / 255),
                "sat": float(hsv[..., 1].mean() / 255), "hue": _hue_name(hsv),
                "sharp": float(cv2.Laplacian(gray, cv2.CV_32F).var()),
-               "motion": float(np.mean(diffs[-step:]))}
+               "motion": float(np.median(diffs[-step:]))}
         if person is not None:
             try:
                 m = person(fr)
@@ -302,7 +309,9 @@ def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True,
                 row["person"] = round(area, 3)
                 row["px"] = round(float(xs.mean() / m.shape[1]), 2) if area > 0.01 else -1.0
                 row["py"] = round(float(ys.mean() / m.shape[0]), 2) if area > 0.01 else -1.0
-            except Exception:
+            except Exception as e:
+                person_err = f"{type(e).__name__}: {e}"
+                log(f"  WARNING: person cutout stopped working ({person_err[:200]}). --person filters will be off.")
                 person = None
         rows.append(row)
         if use_clip:
@@ -312,10 +321,20 @@ def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True,
         ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(cv2.resize(fr, (tw, th), interpolation=cv2.INTER_AREA),
                                                     cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
         thumbs.append(jpg.tobytes())
+    # shots: the same cut finder that reads finished edits (picture change that is not just brightness)
+    cuts, _ = va_video.detect_cuts(stats)
+    cut_frames = [c["frame"] for c in cuts]
+    shot_starts = [0.0] + [round(c / det_fps, 2) for c in cut_frames]
+    for r in rows:
+        r["shot"] = int(np.searchsorted(cut_frames, r.pop("i"), side="right"))
+    if person is None:
+        for r in rows:
+            r.pop("person", None)
     shot_ends = shot_starts[1:] + [dur]
     data = {"meta": np.frombuffer(json.dumps({
         "src": path, "duration": dur, "fps": info.get("fps", 30.0), "sample_fps": sample_fps,
         "shots": [[a, b] for a, b in zip(shot_starts, shot_ends)], "rows": rows,
+        "person_ok": person is not None, "person_error": person_err,
         "version": INDEX_VERSION}, ensure_ascii=True).encode(), np.uint8)}
     lens = np.array([len(b) for b in thumbs], np.int64)
     data["thumb_len"] = lens
@@ -356,12 +375,17 @@ def all_indexes(cache_dir):
 
 # ----------------------------------------------------------------------------- search
 
+def is_blank(r):
+    """Black or empty frames (fades, loading screens, title cards on black)."""
+    return r["luma"] < 0.05 or (r["sharp"] < 8 and r["sat"] < 0.08)
+
+
 def _keep(r, f):
+    if not f.get("blank") and is_blank(r):
+        return False
     p = r.get("person")
-    if f.get("person"):
-        want = f["person"]
-        if p is None:
-            return True                       # no cutout data: can't judge, keep
+    want = f.get("person")
+    if want and p is not None:            # no cutout data for this file: the caller warns about it
         if want == "none" and p > 0.02:
             return False
         if want == "any" and p <= 0.02:

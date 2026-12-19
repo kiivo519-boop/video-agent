@@ -1353,6 +1353,13 @@ def cmd_find(a):
     if not idx:
         sys.exit("Nothing indexed yet: python va.py index FOOTAGE_FOLDER")
     filters = {k: getattr(a, k) for k in ("person", "motion", "bright", "color") if getattr(a, k)}
+    if a.person:
+        bad = [m for m in idx if not m.get("person_ok", any("person" in r for r in m["rows"]))]
+        if bad:
+            print(f"WARNING: no person data for {len(bad)} of {len(idx)} videos "
+                  f"({', '.join(os.path.basename(m['src']) for m in bad[:4])}), so --person can't filter them. "
+                  + (f"Cause: {bad[0].get('person_error')}. " if bad[0].get('person_error') else "")
+                  + "Run doctor, then index again.")
     query = " ".join(a.query).strip() if a.query else ""
     near = None
     if a.like:
@@ -1429,7 +1436,7 @@ def cmd_commons(a):
     if not query:
         sys.exit('commons "what you need"   then   commons get N')
     try:
-        items = va_assets.commons_search(query, a.n, a.min_width)
+        items, used = va_assets.commons_search(query, a.n, a.min_width)
     except Exception as e:
         sys.exit(f"Wikimedia Commons did not answer ({e}). Ask the person for the picture instead.")
     os.makedirs(cache, exist_ok=True)
@@ -1438,6 +1445,8 @@ def cmd_commons(a):
     if not items:
         print("Nothing with a free licence found. Try other words (English works best), or ask the person for a file.")
         return
+    if used != query:
+        print(f"Nothing for all the words; found with \"{used}\". Short queries of 1-3 English words work best.")
     print(f"{len(items)} pictures on Wikimedia Commons with a free licence:")
     for k, it in enumerate(items, 1):
         print(f"  {k:<2} {it['title'][:60]}  {it['width']}x{it['height']}  {it['license']}  by {it['author'][:40]}")

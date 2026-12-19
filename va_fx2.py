@@ -55,7 +55,10 @@ def _segmenter():
         import mediapipe as mp  # noqa: F401
         from mediapipe.tasks import python as mpt
         from mediapipe.tasks.python import vision
-        opts = vision.ImageSegmenterOptions(base_options=mpt.BaseOptions(model_asset_path=_model_path()),
+        # the model goes in as bytes: MediaPipe can't open paths with non-ASCII letters on Windows
+        with open(_model_path(), "rb") as f:
+            model = f.read()
+        opts = vision.ImageSegmenterOptions(base_options=mpt.BaseOptions(model_asset_buffer=model),
                                             output_confidence_masks=True,
                                             running_mode=vision.RunningMode.IMAGE)
         _seg = vision.ImageSegmenter.create_from_options(opts)

@@ -17,6 +17,7 @@ import numpy as np
 
 import va_video
 
+DRAWN_FX = {"fire", "rim", "glow", "rays"}
 GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush"}
 WHY = {
     "NO_PERSON": "fire with no person in frame",
@@ -78,7 +79,12 @@ def run(proj, ctx, video, f_off, verbose=True):
         rf = r.astype(np.int16)
         cf = c.astype(np.int16)
         dR = rf[..., 0] - cf[..., 0]
-        warm = (dR > 45) & ((rf[..., 0] - rf[..., 2]) > 60)
+        if active & DRAWN_FX:
+            # fire the effect drew: warmer than the clean frame, and not warm already
+            # (real flames, sunsets and red lights in the footage are not the effect's fault)
+            warm = (dR > 45) & ((rf[..., 0] - rf[..., 2]) > 60) & ((cf[..., 0] - cf[..., 2]) < 40)
+        else:
+            warm = np.zeros(dR.shape, bool)
         cov = float(warm.mean())
         m = cv2.resize(track.mask(f), (w, h))
         t = track.info[min(f, len(track.info) - 1)]

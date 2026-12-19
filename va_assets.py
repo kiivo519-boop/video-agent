@@ -36,6 +36,20 @@ def _strip(s):
 
 
 def commons_search(query, n=12, min_width=800):
+    """Commons matches every word, so a long query often finds nothing: drop words from the end
+    until something is found. Returns (items, query actually used)."""
+    words = query.split()
+    tried = []
+    for k in range(len(words), 0, -1):
+        q = " ".join(words[:k])
+        tried.append(q)
+        items = _commons_search(q, n, min_width)
+        if items:
+            return items, q
+    return [], query
+
+
+def _commons_search(query, n=12, min_width=800):
     q = {"action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
          "gsrsearch": f"{query} filetype:bitmap", "gsrlimit": str(min(50, n * 3)),
          "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": "1920"}

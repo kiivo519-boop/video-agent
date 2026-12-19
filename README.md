@@ -11,6 +11,8 @@
 > 4. Задай человеку по одному вопросу: папка эдита; песня и с какой секунды; исходники (или готовая нарезка);
 >    тайминги в формате CapCut (`00:03:12 что там`); образец эдита или «сделай сам»; формат и FPS.
 >
+> Обновление плагина: `claude plugin marketplace update video-agent-tools`, затем `claude plugin update video-agent@video-agent-tools`
+> и перезапуск приложения.
 > Если `plugin marketplace add` падает с «JSON Parse error: Unrecognized token», переименуй
 > `%USERPROFILE%\.claude\plugins\known_marketplaces.json` (например в `known_marketplaces.json.bak`) и повтори.
 
@@ -62,6 +64,16 @@ PowerShell пишет «выполнение сценариев отключен
 ```
 
 Потом перезапусти приложение и сделай шаг 2 через **+**.
+
+**Обновить плагин** (когда в репозитории вышло новое): в cmd по очереди
+
+```
+claude.cmd plugin marketplace update video-agent-tools
+claude.cmd plugin update video-agent@video-agent-tools
+```
+
+потом закрой и открой приложение Claude. Одной первой команды мало: она обновляет только список,
+а сам плагин остаётся старым. Проверить версию: `claude.cmd plugin list` (номер рядом с video-agent).
 
 Когда репозиторий станет публичным, ZIP не нужен: `/plugin marketplace add kiivo519-boop/video-agent`
 (или одной строкой `/plugin install video-agent --marketplace kiivo519-boop/video-agent`).
