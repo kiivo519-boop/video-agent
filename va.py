@@ -1308,6 +1308,163 @@ def cmd_diff(a):
         print(f"  f{r0}-f{r1}  ({mm}:{r0 / fps - 60 * mm:05.2f} - {r1 / fps:.2f}s)")
 
 
+def _index_dir(d):
+    return os.path.join(d, "cache", "index")
+
+
+def cmd_index(a):
+    import va_find
+    d = proj_dir(a)
+    files = va_find.list_videos(a.paths)
+    if not files:
+        sys.exit("No videos found in: " + ", ".join(a.paths))
+    use_clip = not a.no_clip
+    clip = None
+    if use_clip:
+        why = va_find.clip_status()
+        if why:
+            print(f"Search by description is off: {why}. Indexing colour, motion, person only.")
+            use_clip = False
+        else:
+            try:
+                clip = va_find.Clip()
+            except Exception as e:
+                print(f"Search by description is off: {e}")
+                use_clip = False
+    import time
+    t0 = time.time()
+    for k, f in enumerate(files, 1):
+        print(f"[{k}/{len(files)}] {f}", flush=True)
+        va_find.index_video(f, _index_dir(d), a.fps, use_clip=use_clip, use_person=not a.no_person, clip=clip)
+    idx = va_find.all_indexes(_index_dir(d))
+    n = sum(len(m["rows"]) for m in idx)
+    shots = sum(len(m["shots"]) for m in idx)
+    print(f"Indexed {len(idx)} videos: {shots} shots, {n} frames looked at, in {time.time() - t0:.0f}s."
+          + (" Search by description: on." if any(m["clip"] is not None for m in idx) else ""))
+    print('Next: python va.py find "what you need, in English"  (or find --person close --motion high)')
+
+
+def cmd_find(a):
+    import va_find
+    d = proj_dir(a)
+    idx = va_find.all_indexes(_index_dir(d))
+    if a.inside:
+        idx = [m for m in idx if a.inside.lower() in m["src"].lower()]
+    if not idx:
+        sys.exit("Nothing indexed yet: python va.py index FOOTAGE_FOLDER")
+    filters = {k: getattr(a, k) for k in ("person", "motion", "bright", "color") if getattr(a, k)}
+    query = " ".join(a.query).strip() if a.query else ""
+    near = None
+    if a.like:
+        import cv2
+        import numpy as np
+        if a.like.lower().endswith(va_find.VIDEO_EXT):
+            sys.exit("--like takes a picture (png/jpg). For a frame of a video: look first, then use looks/*.png")
+        near = cv2.imdecode(np.fromfile(a.like, np.uint8), cv2.IMREAD_COLOR)
+        if near is None:
+            sys.exit(f"Can't read the picture {a.like}")
+        near = cv2.cvtColor(near, cv2.COLOR_BGR2RGB)
+    clip = None
+    has_emb = any(m["clip"] is not None for m in idx)
+    if (query or near is not None):
+        why = va_find.clip_status()
+        if why or not has_emb:
+            print(f"Search by description is not available ({why or 'the index has no CLIP data; run doctor, then index again'}).")
+            print("Showing the shots that pass the filters instead. Look at the sheet and pick by eye.")
+            query, near = "", None
+        else:
+            clip = va_find.Clip()
+    if query and any(ord(ch) > 127 for ch in query):
+        print("NOTE: CLIP understands English best. Write the description in English.")
+    res = va_find.search(idx, query or None, near, filters, a.top, a.min_len, clip)
+    if not res:
+        sys.exit("Nothing matches. Loosen the filters, or the footage may not have it: tell the person what is missing.")
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    import re
+    fl = "_".join(f"{k}-{v}" for k, v in filters.items())
+    slug = re.sub(r"[^A-Za-z0-9-]+", "_", "_".join(x for x in (query, os.path.basename(a.like or ""), fl) if x)
+                  or "all").strip("_")[:60] or "find"
+    png = va_find.sheet(res, os.path.join(d, "looks", f"find_{slug}.png"))
+    what = f'"{query}"' if query else (f"like {a.like}" if near is not None else "filters only")
+    print(f"Best {len(res)} shots for {what}. Contact sheet: {png}")
+    if query:
+        print("score = how well the picture matches the words (CLIP). Compare the scores with each other: "
+              "a top group clearly above the rest is a real match; all close together means nothing fits well.")
+    elif near is not None:
+        print("score = how alike the pictures are (CLIP): about 0.9+ is nearly the same shot.")
+    for k, (m, i, r, score) in enumerate(res, 1):
+        s0, s1 = m["shots"][r["shot"]]
+        sc = f"{score:.2f}  " if score is not None else ""
+        print(f"  #{k:<2} {sc}{os.path.basename(m['src'])}  at {r['t']:.1f}s  (shot {s0:.2f}-{s1:.2f}s, {s1 - s0:.1f}s)  "
+              f"{va_find.describe(r)}")
+        print(f"       clip add \"{m['src']}\" --in {max(s0, r['t'] - 0.3):.2f} --until ...")
+    print("Open the sheet and check the picture really is what you need before using it. "
+          "Nothing fits? Say plainly what is missing and ask the person for a file.")
+
+
+def cmd_commons(a):
+    import va_assets
+    d = proj_dir(a)
+    cache = os.path.join(d, "cache")
+    last = os.path.join(cache, "commons_last.json")
+    if a.what and a.what[0] == "get":
+        if not os.path.exists(last):
+            sys.exit('Search first: python va.py commons "what you need"')
+        with open(last, encoding="utf-8") as f:
+            items = json.load(f)
+        nums = [int(x) for x in a.what[1:] if x.isdigit()]
+        if not nums:
+            sys.exit("commons get N  (N from the last search list)")
+        for n in nums:
+            if not 1 <= n <= len(items):
+                sys.exit(f"No result {n} in the last search (1..{len(items)})")
+            path, line = va_assets.download(items[n - 1], os.path.join(d, "assets"))
+            with open(os.path.join(d, "edits.log"), "a", encoding="utf-8") as f:
+                f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}  asset {line}\n")
+            print(f"Saved {path}\n  {line}")
+        print("Show the person the picture and who made it before it goes into the edit. "
+              "Put it in like a clip: python va.py clip add assets/FILE.jpg --in 0 --until ...")
+        return
+    query = " ".join(a.what)
+    if not query:
+        sys.exit('commons "what you need"   then   commons get N')
+    try:
+        items = va_assets.commons_search(query, a.n, a.min_width)
+    except Exception as e:
+        sys.exit(f"Wikimedia Commons did not answer ({e}). Ask the person for the picture instead.")
+    os.makedirs(cache, exist_ok=True)
+    with open(last, "w", encoding="utf-8") as f:
+        json.dump(items, f, ensure_ascii=False, indent=1)
+    if not items:
+        print("Nothing with a free licence found. Try other words (English works best), or ask the person for a file.")
+        return
+    print(f"{len(items)} pictures on Wikimedia Commons with a free licence:")
+    for k, it in enumerate(items, 1):
+        print(f"  {k:<2} {it['title'][:60]}  {it['width']}x{it['height']}  {it['license']}  by {it['author'][:40]}")
+        if it.get("description"):
+            print(f"     {it['description'][:110]}")
+        print(f"     {it['page']}")
+    print("Pick by the title and page, then: python va.py commons get N  (saves it with its licence)")
+
+
+def cmd_asset(a):
+    import va_assets
+    d = proj_dir(a)
+    if not os.path.exists(a.file):
+        sys.exit(f"No file {a.file}")
+    adir = os.path.join(d, "assets")
+    os.makedirs(adir, exist_ok=True)
+    dst = a.file
+    if os.path.abspath(os.path.dirname(a.file)) != os.path.abspath(adir):
+        dst = os.path.join(adir, os.path.basename(a.file))
+        shutil.copy2(a.file, dst)
+    line = va_assets.record(adir, dst, {"title": a.title or os.path.basename(a.file), "source": a.source,
+                                        "license": a.license, "author": a.author or "unknown"})
+    with open(os.path.join(d, "edits.log"), "a", encoding="utf-8") as f:
+        f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}  asset {line}\n")
+    print(f"Recorded {dst}\n  {line}")
+
+
 def cmd_undo(a):
     d = proj_dir(a)
     hist = sorted(glob.glob(os.path.join(d, ".history", "*.json")))
@@ -1509,6 +1666,40 @@ def main():
     s.add_argument("--window", type=float, default=0.1, help="how near (s) a hit must be to count as under the mark")
     s.add_argument("--min", type=float, default=0.3, help="strength for 'big moments with no mark'")
     s.set_defaults(fn=cmd_marks)
+
+    s = sub.add_parser("index", help="look through footage once so find can search it (folder or files)")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--fps", type=float, default=2.0, help="frames a second to look at (default 2)")
+    s.add_argument("--no-clip", action="store_true", help="skip search by description (faster)")
+    s.add_argument("--no-person", action="store_true", help="skip the person cutout (faster)")
+    s.set_defaults(fn=cmd_index)
+
+    s = sub.add_parser("find", help='shots in the indexed footage: find "explosion at night" --person close ...')
+    s.add_argument("query", nargs="*", help="what the shot shows, in English (needs onnxruntime)")
+    s.add_argument("--like", help="a picture: find shots that look like it")
+    s.add_argument("--person", choices=["none", "any", "close", "wide"])
+    s.add_argument("--motion", choices=["low", "high"])
+    s.add_argument("--bright", choices=["dark", "light"])
+    s.add_argument("--color", choices=["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "neutral"])
+    s.add_argument("--min-len", type=float, default=0.0, help="shot at least this many seconds long")
+    s.add_argument("--in", dest="inside", help="only files whose path contains this")
+    s.add_argument("--top", type=int, default=12)
+    s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("commons", help='free-licence pictures: commons "storm clouds", then commons get N')
+    s.add_argument("what", nargs="*")
+    s.add_argument("-n", type=int, default=12)
+    s.add_argument("--min-width", type=int, default=800)
+    s.set_defaults(fn=cmd_commons)
+
+    s = sub.add_parser("asset", help="record a picture from elsewhere with its source and licence")
+    s.add_argument("action", choices=["add"])
+    s.add_argument("file")
+    s.add_argument("--source", required=True, help="page where it came from")
+    s.add_argument("--license", required=True)
+    s.add_argument("--author")
+    s.add_argument("--title")
+    s.set_defaults(fn=cmd_asset)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--render", help="also draw how strongly effects change each frame in this render")

@@ -95,7 +95,7 @@ def strip(proj, events, center, before, after, tile_w, out_png, wav_path=None, m
         rows_out.append({"frame": f, "t": round(f / fps, 3), "luma": round(luma, 3), "change": round(diff, 1),
                          "hits": [f'{e["kind"]}({e["s"]:.2f})' for e in hits_here],
                          "fx": act, "cut_in": cut})
-    cv2.imwrite(out_png, img)
+    va_video.imwrite(out_png, img)
     return rows_out
 
 
@@ -180,4 +180,4 @@ def overview(proj, events, out_png, f0, f1, cuts=(), fx=(), px_per_frame=None, i
             cv2.line(lane, p0, p1, (80, 255, 120), 1)
         _txt(lane, "how strongly effects change the picture, frame by frame", 22, 12, 0.35)
         extra.append(lane)
-    cv2.imwrite(out_png, np.vstack([img] + extra) if extra else img)
+    va_video.imwrite(out_png, np.vstack([img] + extra) if extra else img)

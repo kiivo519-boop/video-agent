@@ -160,7 +160,7 @@ def sheet(proj, ctx, video, f_off, mos, out_png, tile=220):
     head = np.full((22, rows[0].shape[1], 3), 40, np.uint8)
     cv2.putText(head, "render | person cutout (blue) | fire (red) vs where fire may be (green)", (4, 15),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.imwrite(out_png, np.vstack([head] + rows))
+    va_video.imwrite(out_png, np.vstack([head] + rows))
     return out_png
 
 

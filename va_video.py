@@ -35,6 +35,9 @@ def probe(path: str) -> dict:
     return res
 
 
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+
+
 def decode(path: str, fps: float, w: int, h: int, start_s: float = 0.0, nframes: int | None = None,
            fit: str = "cover", speed: float = 1.0):
     """Yield RGB frames (h, w, 3 uint8) at exactly `fps`, starting at source time start_s."""
@@ -44,7 +47,12 @@ def decode(path: str, fps: float, w: int, h: int, start_s: float = 0.0, nframes:
         sc = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
     vf = (f"setpts=PTS/{speed}," if speed != 1.0 else "") + f"fps={fps}," + sc + ",setsar=1"
     cmd = ["ffmpeg", "-v", "error"]
-    if start_s > 0:
+    still = path.lower().endswith(IMAGE_EXT)
+    if still:                      # a picture used as a clip: the same frame for as long as asked
+        cmd += ["-loop", "1"]
+        if nframes is None:
+            nframes = int(round(fps))
+    elif start_s > 0:
         cmd += ["-ss", f"{start_s:.6f}"]
     cmd += ["-i", path, "-an", "-vf", vf]
     if nframes is not None:
@@ -70,6 +78,18 @@ def decode(path: str, fps: float, w: int, h: int, start_s: float = 0.0, nframes:
         while got < nframes:
             got += 1
             yield last
+
+
+def imwrite(path, img):
+    """cv2.imwrite that also works for paths with non-ASCII letters on Windows."""
+    import cv2
+    ext = os.path.splitext(path)[1] or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        raise RuntimeError(f"could not encode {path}")
+    with open(path, "wb") as f:
+        f.write(buf.tobytes())
+    return True
 
 
 def thumb_gray(img):
