@@ -155,6 +155,9 @@ def parse_frame(p, s):
     fps = p["fps"]
     if s.startswith("f") and s[1:].lstrip("-").isdigit():
         return int(s[1:])
+    if ":" in s:
+        mm, ss = s.split(":", 1)
+        return int(round((int(mm) * 60 + float(ss)) * fps))
     if s[:1] in ("e", "c") and s[1:].isdigit():
         for e in p.get("effects", []) + p.get("clips", []):
             if e["id"] == s:
@@ -997,6 +1000,87 @@ def cmd_cutplan(a):
     print(f"  last: f{prev}-f{total}")
 
 
+def cmd_at(a):
+    """Everything at one moment, so a note like "at 0:12 the flash is too much" can be found and fixed."""
+    import va_look
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    c = parse_frame(p, a.at)
+    span = int(round(a.span * fps))
+    f0, f1 = max(0, c - span), c + span
+    ev = hits(p)["events"]
+    part = next((s for s in p.get("sections", []) if s["f0"] <= c < s["f1"]), None)
+    mm = int(c / fps // 60)
+    print(f"{mm}:{c / fps - 60 * mm:05.2f} = f{c}. Window f{f0}-f{f1} (+-{a.span}s)" + (f", part {part['name']}" if part else ""))
+    big = [e for e in ev if f0 <= e["frame"] <= f1 and (e["kind"] in ("drop", "accent") or (e["kind"] == "kick" and e["s"] >= 0.6))]
+    print("  hits:  " + (", ".join(f"{e['kind']} f{e['frame']}" for e in big) or "none strong"))
+    cuts = sorted(set([x["start"] for x in p.get("clips", []) if f0 <= x.get("start", -1) <= f1] +
+                      [x for x in p.get("_base_cuts", ()) if f0 <= x <= f1]))
+    print("  cuts:  " + (", ".join(f"f{x}" for x in cuts) or "none"))
+    print("  effects touching this window (id, type, frames, strength, note):")
+    rows = [e for e in p.get("effects", []) if e["frame"] <= f1 and e["frame"] + e["len"] > f0]
+    for e in sorted(rows, key=lambda e: (e["len"] > 3 * span, e["frame"])):
+        long_ = e["len"] > 3 * span
+        print(f"    {e['id']:<5} {e['type']:<10} f{e['frame']}-f{e['frame'] + e['len'] - 1}  s={e.get('s', 1.0)}"
+              + ("  (long, covers the whole window)" if long_ else "") + (f"  [{e['note']}]" if e.get("note") else ""))
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    stem = os.path.join(d, "looks", f"at_f{c:05d}")
+    va_look.strip(p, ev, c, min(span, 12), min(span, 12), 160, stem + ".png", None, ctx=make_ctx(p))
+    print(f"  picture: {stem}.png")
+    print("Fix only here: fx rm eN | fx set eN --s 0.5 | fx set eN --shift -1 | fx add ... --at f{c};"
+          " a long effect: fx split eN --at fX (then change one piece). Then: render (only changed pieces redo),"
+          " then: diff OLD.mp4 NEW.mp4 to prove nothing else changed.")
+
+
+def cmd_split(a):
+    d = proj_dir(a)
+    p = load(d)
+    e = next((x for x in p.get("effects", []) if x["id"] == a.id), None)
+    if not e:
+        sys.exit(f"No effect {a.id}")
+    cut = parse_frame(p, a.at)
+    if not (e["frame"] < cut < e["frame"] + e["len"]):
+        sys.exit(f"f{cut} is not inside {a.id} (f{e['frame']}-f{e['frame'] + e['len'] - 1})")
+    e2 = dict(e)
+    e2["id"] = next_id(p, "e", "effects")
+    e2["frame"] = cut
+    e2["len"] = e["frame"] + e["len"] - cut
+    e["len"] = cut - e["frame"]
+    e2["split_from"] = e["id"]
+    p["effects"].append(e2)
+    save(p, f"split {a.id} at f{cut} -> {e2['id']}")
+    print(f"{e['id']}: f{e['frame']}-f{cut - 1}, {e2['id']}: f{cut}-f{cut + e2['len'] - 1}")
+
+
+def cmd_diff(a):
+    """Which frames differ between two renders: proof that a fix stayed in its place."""
+    import numpy as np
+    pa, pb = va_video.probe(a.old), va_video.probe(a.new)
+    fps = a.fps or pa["fps"]
+    w = 160
+    h = max(2, int(round(w * pa["height"] / pa["width"])) // 2 * 2)
+    changed = []
+    for i, (x, y) in enumerate(zip(va_video.decode(a.old, fps, w, h), va_video.decode(a.new, fps, w, h))):
+        d = np.abs(x.astype(np.int16) - y.astype(np.int16)).max(2)
+        # re-encoding alone moves pixels by a few levels; a real change moves many pixels a lot
+        if float((d > 25).mean()) > a.thresh / 100:
+            changed.append(i)
+    ranges = []
+    for f in changed:
+        if ranges and f - ranges[-1][1] <= 2:
+            ranges[-1][1] = f
+        else:
+            ranges.append([f, f])
+    if not ranges:
+        print("No visible difference.")
+        return
+    print(f"{len(changed)} frames changed, in {len(ranges)} places:")
+    for r0, r1 in ranges:
+        mm = int(r0 / fps // 60)
+        print(f"  f{r0}-f{r1}  ({mm}:{r0 / fps - 60 * mm:05.2f} - {r1 / fps:.2f}s)")
+
+
 def cmd_undo(a):
     d = proj_dir(a)
     hist = sorted(glob.glob(os.path.join(d, ".history", "*.json")))
@@ -1166,6 +1250,23 @@ def main():
     s = sub.add_parser("cutplan", help="where to cut, following a learned style (cut rate, hits, shot length)")
     s.add_argument("--style", required=True)
     s.set_defaults(fn=cmd_cutplan)
+
+    s = sub.add_parser("at", help="everything at one moment (for notes like 'at 0:12 ...'): hits, cuts, effects, picture")
+    s.add_argument("at", help="0:12, 12.4, or f372")
+    s.add_argument("--span", type=float, default=0.5, help="seconds around it")
+    s.set_defaults(fn=cmd_at)
+
+    s = sub.add_parser("split", help="cut a long effect in two at a frame, to change only one side")
+    s.add_argument("id")
+    s.add_argument("--at", required=True)
+    s.set_defaults(fn=cmd_split)
+
+    s = sub.add_parser("diff", help="which frames differ between two renders")
+    s.add_argument("old")
+    s.add_argument("new")
+    s.add_argument("--fps", type=float)
+    s.add_argument("--thresh", type=float, default=0.5, help="percent of pixels that must change clearly")
+    s.set_defaults(fn=cmd_diff)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--render", help="also draw how strongly effects change each frame in this render")

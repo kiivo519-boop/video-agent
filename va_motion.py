@@ -156,9 +156,7 @@ def remap_table(effects, cuts, f0, f1):
     if not vel:
         return None
     g = np.arange(f0, f1, dtype=np.float64)
-    for e in [x for x in vel if x["type"] == "freeze"]:
-        for f in range(max(e["frame"], f0), min(e["frame"] + e["len"], f1)):
-            g[f - f0] = e["frame"]
+    freezes = [x for x in vel if x["type"] == "freeze"]
     vel = [e for e in vel if e["type"] == "velocity"]
     for e in vel:
         a, b = e["frame"], e["frame"] + e["len"]
@@ -173,6 +171,17 @@ def remap_table(effects, cuts, f0, f1):
                 y = ease(curve, x)
                 y = x + s * (y - x)              # strength blends the curve with normal speed
                 g[f - f0] = sa + y * L
+    # freezes go on top of speed ramps: hold whatever the first frame of the freeze shows
+    for e in freezes:
+        hold = None
+        if f0 <= e["frame"] < f1:
+            hold = g[e["frame"] - f0]
+        else:
+            hold = remap_table([x for x in effects if x is not e and x["type"] == "velocity"], cuts,
+                               e["frame"], e["frame"] + 1)
+            hold = float(hold[0]) if hold is not None else float(e["frame"])
+        for f in range(max(e["frame"], f0), min(e["frame"] + e["len"], f1)):
+            g[f - f0] = hold
     return g
 
 

@@ -163,11 +163,11 @@ class MaskTrack:
         return self
 
     def mask(self, f):
-        self.build()
+        self.build(verbose=False)
         f = min(max(0, f), len(self.m) - 1)
         return self.m[f].astype(np.float32) / 255
 
     def gate(self, f):
-        self.build()
+        self.build(verbose=False)
         f = min(max(0, f), len(self.gate_arr) - 1)
         return float(self.gate_arr[f])
