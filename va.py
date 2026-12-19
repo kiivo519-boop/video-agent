@@ -135,7 +135,8 @@ def hits(p):
 
 def make_ctx(p):
     import va_fx2
-    return va_fx2.Ctx(hits(p)["events"], os.path.join(p["_dir"], "cache"), p["fps"])
+    return va_fx2.Ctx(hits(p)["events"], os.path.join(p["_dir"], "cache"), p["fps"], proj=p,
+                      raw_masks=p.get("masks") == "raw")
 
 
 def audio_src(p):
@@ -548,7 +549,8 @@ CHUNK = 60
 
 
 def _chunk_key(p, f0, f1, w, h):
-    rel = {"size": [w, h], "fps": p["fps"], "f": [f0, f1]}
+    import va_track
+    rel = {"size": [w, h], "fps": p["fps"], "f": [f0, f1], "masks": p.get("masks", "track"), "mv": va_track.VERSION}
     if p.get("base"):
         st = os.stat(p["base"])
         rel["base"] = [p["base"], st.st_size, int(st.st_mtime)]
@@ -607,6 +609,50 @@ def cmd_render(a):
     save(p, f"render f{f0}-f{f1} -> {out}")
     print(f"Done: {out}  ({f1 - f0} frames, {(f1 - f0) / fps:.2f}s; {made} pieces rendered, {reused} reused)")
     print(f"Check timing of the result: python va.py check \"{out}\"")
+
+
+def _latest_render(d):
+    rs = sorted(glob.glob(os.path.join(d, "renders", "*.mp4")), key=os.path.getmtime)
+    return rs[-1] if rs else None
+
+
+def cmd_qc(a):
+    import re
+    import va_qc
+    d = proj_dir(a)
+    p = load(d)
+    video = a.video or _latest_render(d)
+    if not video:
+        sys.exit("No render yet. Run: python va.py render --preview 480")
+    m = re.search(r"render_f(\d+)-f\d+", os.path.basename(video))
+    f_off = a.start_frame if a.start_frame is not None else (int(m.group(1)) if m else 0)
+    ctx = make_ctx(p)
+    print(f"Checking how the effects look in {os.path.basename(video)} (starts at f{f_off}) ...", flush=True,
+          file=sys.stderr if a.json else sys.stdout)
+    rows = va_qc.run(p, ctx, video, f_off, verbose=not a.json)
+    mos = va_qc.moments(rows)
+    fps = p["fps"]
+    fire_frames = [r for r in rows if r["fire"] > 0.02]
+    bad = [r for r in rows if r["flags"]]
+    if a.json:
+        print(json.dumps({"moments": [{k: v for k, v in mo.items() if k != "frames"} for mo in mos],
+                          "frames": rows}, ensure_ascii=False))
+        return
+    print(f"\n{len(rows)} frames, fire/rim visible in {len(fire_frames)}, problems in {len(bad)} frames, "
+          f"{len(mos)} moments:")
+    if not mos:
+        print("  none found. The effects sit on the person everywhere.")
+    for mo in mos:
+        why = ", ".join(f"{va_qc.WHY[k]} x{v}" for k, v in sorted(mo["why"].items(), key=lambda x: -x[1]))
+        mm = int(mo["f0"] / fps // 60)
+        ss = mo["f0"] / fps - 60 * mm
+        print(f"  {mm}:{ss:05.2f}  f{mo['f0']}-f{mo['f1']} ({mo['f1'] - mo['f0'] + 1} fr)  {why}")
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    out = os.path.join(d, "looks", f"qc_{os.path.splitext(os.path.basename(video))[0]}.png")
+    if va_qc.sheet(p, ctx, video, f_off, mos, out):
+        print(f"\nPicture of the worst frame of each moment: {out}")
+    print("Fix: the cutout track already fades fire/rim/bgdark where the cutout is unreliable (gate). "
+          "For what is left, lower or cut the effect there: python va.py fx set eN --s 0.5, or split it with --to.")
 
 
 def cmd_undo(a):
@@ -729,6 +775,12 @@ def main():
     s.add_argument("--start-frame", type=int, help="edit frame where this video starts (read from render_fA-fB names)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("qc", help="how the effects LOOK in a render: fire off the person, jittery cutout, clipping")
+    s.add_argument("video", nargs="?", help="a render of this project (default: the newest in renders/)")
+    s.add_argument("--start-frame", type=int)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_qc)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--from", dest="frm")

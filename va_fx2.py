@@ -73,6 +73,7 @@ class MaskCache:
             return self.mem[f][1]
         tiny = cv2.resize(img, (48, 48), interpolation=cv2.INTER_AREA)
         key = hashlib.sha1(tiny.tobytes()).hexdigest()[:16]
+        self.last_key = key
         p = os.path.join(self.path, key + ".npy")
         if os.path.exists(p):
             m = np.load(p).astype(np.float32) / 255
@@ -90,9 +91,13 @@ class MaskCache:
 class Ctx:
     """What heavy effects need besides the frame: hit pulses and person masks."""
 
-    def __init__(self, events, cache_dir, fps):
+    def __init__(self, events, cache_dir, fps, proj=None, raw_masks=False):
         self.fps = fps
         self.masks = MaskCache(cache_dir)
+        self.track = None
+        if proj is not None and not raw_masks:
+            import va_track
+            self.track = va_track.MaskTrack(proj, cache_dir, self.masks)
         self.lists = {}
         kick = [(e["frame"], min(1.0, e["s"])) for e in events if e["kind"] == "kick" and e["s"] >= 0.4]
         acc = [(e["frame"], 1.0) for e in events if e["kind"] in ("accent", "drop")]
@@ -109,7 +114,13 @@ class Ctx:
         return best
 
     def mask(self, f, img):
+        if self.track is not None:
+            return self.track.mask(f)
         return self.masks.get(f, img)
+
+    def gate(self, f):
+        """0..1: how much to trust the person mask here (1 when the track is off)."""
+        return 1.0 if self.track is None else self.track.gate(f)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -292,6 +303,9 @@ def apply(img, e, p, L, fps, f, ctx):
     t = f / fps
     typ = e["type"]
     if typ in ("fire", "rim", "bgdark"):
+        amt *= ctx.gate(f)          # no person / unreliable mask: the effect fades out instead of spilling
+        if amt <= 0.01:
+            return img
         m = ctx.mask(f, img)
         if typ == "fire":
             return fire(img, m, t, amt, e.get("height", 1.0) * (0.85 + 0.4 * pulse))
