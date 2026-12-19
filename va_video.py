@@ -139,6 +139,7 @@ EFFECTS = {
     "push": (60, "slow push-in over the whole length (builds)"),
     "riser": (60, "build-up: push-in, colour split and shake that grow until the end"),
     "hush": (4, "quiet before the drop: darker, greyer, softer, cut off sharply by the drop"),
+    "freeze": (6, "freeze frame: holds the picture of its first frame (timeline does not shift)"),
     "velocity": (60, "speed ramp inside each shot (cuts stay on their beats): --curve outin|inout|in|out"),
 }
 PRESETS = {
@@ -266,7 +267,7 @@ class FrameSource:
         """Frames with speed ramps applied (cuts never move)."""
         import va_motion
         p = self.p
-        vel = [e for e in p.get("effects", []) if e["type"] == "velocity"]
+        vel = [e for e in p.get("effects", []) if e["type"] in ("velocity", "freeze")]
         if not vel:
             yield from self.plain(f0, f1)
             return

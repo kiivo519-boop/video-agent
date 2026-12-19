@@ -776,6 +776,19 @@ def cmd_arrange(a):
         return [e for e in ev if e["kind"] == kind and f0 <= e["frame"] < f1 and e["s"] >= min_s]
 
     heavy = not a.light
+    prof = None
+    if getattr(a, "style", None):
+        import va_style
+        prof = va_style.load_profile(STYLES, a.style)
+        # punches per 10 s and flashes per 10 s from the editor's own edits
+        zr = min(6.0, prof.get("zooms_per_10s", 3.0))
+        a.kick_gap = max(6, int(round(10 * fps / max(0.5, zr))))
+        a.kick_min = 0.5
+    acc_cycle = ["flash", "zoom"]
+    if prof:
+        oa = prof.get("on_accent", {})
+        acc_cycle = [k for k, v in sorted(oa.items(), key=lambda x: -(x[1] or 0)) if (v or 0) >= 0.15 and k != "cut"] or ["zoom"]
+    acc_i = 0
     for s in secs:
         k, f0, f1 = s["kind"], s["f0"], min(s["f1"], total)
         if f1 <= f0:
@@ -806,8 +819,19 @@ def cmd_arrange(a):
                 add("glow", f0, f1 - f0, 0.5, pulse="kick")
             last = -99
             for e in hits_in("accent", f0 + 6, f1):
-                add("flash", e["frame"], 5, 0.8, snap=f"accent {e['t']:.3f}s", note="accent")
-                add("zoom", e["frame"], 6, 0.8)
+                if prof is None:
+                    add("flash", e["frame"], 5, 0.8, snap=f"accent {e['t']:.3f}s", note="accent")
+                    add("zoom", e["frame"], 6, 0.8)
+                else:
+                    # the editor's own accent moves, rotated so the same move is not used every time
+                    mv = acc_cycle[acc_i % len(acc_cycle)]
+                    acc_i += 1
+                    if mv == "shake":
+                        add("shake", e["frame"], 8, 0.8, ease="bounce", snap=f"accent {e['t']:.3f}s", note="accent (style)")
+                    elif mv == "zoom":
+                        add("zoom", e["frame"], 6, 0.8, snap=f"accent {e['t']:.3f}s", note="accent (style)")
+                    else:
+                        add("flash", e["frame"], 5, 0.8, snap=f"accent {e['t']:.3f}s", note="accent (style)")
                 if heavy:
                     add("rays", e["frame"], 12, 1.4, length=1.4)
                     add("rim", e["frame"], 10, 1.2, color=[80, 220, 255])
@@ -860,6 +884,117 @@ def cmd_shots(a):
         if s1 - s0 >= a.min:
             print(f"  {k:<3} {s0:6.2f} {s1:6.2f}  {s1 - s0:5.2f}s  {mv:5.1f}")
     print("A clip of N frames with --ramp-avg R needs a shot at least N/30*R seconds long.")
+
+
+STYLES = os.path.join(HERE, "styles")
+
+
+def cmd_style(a):
+    import va_style
+    os.makedirs(STYLES, exist_ok=True)
+    if a.action == "learn":
+        if not a.videos:
+            sys.exit("style learn EDIT.mp4 [EDIT2.mp4 ...] --name NAME")
+        an = []
+        for v in a.videos:
+            print(f"Reading {os.path.basename(v)} ...", flush=True)
+            an.append(va_style.analyze_edit(v))
+        path = os.path.join(STYLES, f"{a.name}.json")
+        old = []
+        if os.path.exists(path) and a.add:
+            with open(path, encoding="utf-8") as f:
+                old = json.load(f).get("_analyses", [])
+        prof = va_style.build_profile(old + an, a.name)
+        prof["_analyses"] = old + an
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(prof, f, ensure_ascii=False, indent=1)
+        os.replace(path + ".tmp", path)
+        print(f"Style '{a.name}' saved: {path} ({len(prof['edits'])} edits, {prof['seconds']} s)")
+        print("\n".join("  " + x for x in prof["summary"]))
+        return
+    if a.action == "list":
+        for p_ in sorted(glob.glob(os.path.join(STYLES, "*.json"))):
+            print(" ", os.path.splitext(os.path.basename(p_))[0])
+        return
+    prof = va_style.load_profile(STYLES, a.name)
+    print(f"Style '{a.name}' from {', '.join(prof['edits'])} ({prof['seconds']} s):")
+    print("\n".join("  " + x for x in prof["summary"]))
+
+
+def _content(p, step=3):
+    """Per song part: share of frames with a person, bright areas, how much the picture moves."""
+    import numpy as np
+    total = va_video.total_frames(p)
+    secs = p.get("sections") or []
+    if not total or not secs:
+        return {}
+    W, H = p["size"]
+    w = 128
+    h = max(2, int(round(w * H / W)) // 2 * 2)
+    frames = list(va_video.FrameSource(p, w, h).frames(0, total))
+    gate = None
+    try:
+        ctx = make_ctx(p)
+        if ctx.track is not None:
+            ctx.track.build(verbose=False)
+            gate = ctx.track.gate_arr
+    except Exception:
+        gate = None
+    out = {}
+    for s in secs:
+        idx = list(range(s["f0"], min(s["f1"], total), step))
+        if not idx:
+            continue
+        br = float(np.mean([(frames[i].mean(2) > 215).mean() for i in idx]))
+        mv = float(np.median([np.abs(frames[i].astype(int) - frames[i - 1].astype(int)).mean() for i in idx if i > 0] or [0]))
+        per = float(np.mean([gate[i] > 0.5 for i in idx])) if gate is not None else 0.5
+        out[s["kind"]] = {"person": round(per, 2), "bright": round(br, 3), "motion": round(mv, 2)}
+    return out
+
+
+def cmd_ideas(a):
+    import va_style
+    d = proj_dir(a)
+    p = load(d)
+    if not p.get("sections"):
+        sys.exit("First: python va.py sections detect")
+    prof = va_style.load_profile(STYLES, a.style) if a.style else None
+    content = _content(p)
+    ids = va_style.ideas(p["sections"], hits(p)["events"], content, prof, a.n)
+    print("Ideas per part (pick, then look at each one; [новое] = the editor rarely does this):")
+    cur = None
+    for i, x in enumerate(ids, 1):
+        if x["part"] != cur:
+            cur = x["part"]
+            c = content.get(next((s["kind"] for s in p["sections"] if s["name"] == cur), ""), {})
+            print(f"\n  {cur}" + (f"  (person {int(c.get('person', 0) * 100)}%, bright {c.get('bright', 0)}, motion {c.get('motion', 0)})" if c else ""))
+        print(f"   {i}. {x['idea']}" + ("  [новое]" if x["new"] else ""))
+        for cmd in x["commands"]:
+            print(f"        python va.py {cmd}")
+        if x["repeat_on_accents"]:
+            print("        (same on the other accents of this part: python va.py hits --kinds accent)")
+    print("\nRule: no more than two parts in a row with the same move; the second drop must be bigger than the first.")
+
+
+def cmd_cutplan(a):
+    import va_style
+    d = proj_dir(a)
+    p = load(d)
+    if not p.get("sections"):
+        sys.exit("First: python va.py sections detect")
+    prof = va_style.load_profile(STYLES, a.style)
+    ev = hits(p)["events"]
+    src, start = audio_src(p)
+    total = int(round(hits(p)["duration"] * p["fps"]))
+    cuts = va_style.plan_cuts(ev, p["sections"], p["fps"], prof, total)
+    fps = p["fps"]
+    print(f"Cut plan in the style '{a.style}' ({len(cuts)} cuts). Fill each shot with a clip:")
+    prev = 0
+    for i, c in enumerate(cuts, 1):
+        print(f"  c{i}: f{prev}-f{c['frame']} ({(c['frame'] - prev) / fps:.2f}s)  cut on {c['on']} at {c['frame'] / fps:.3f}s [{c['part']}]"
+              f"   -> python va.py clip add SRC --in X --until f{c['frame']}")
+        prev = c["frame"]
+    print(f"  last: f{prev}-f{total}")
 
 
 def cmd_undo(a):
@@ -1008,12 +1143,29 @@ def main():
     s.add_argument("--hush", type=int, default=4, help="frames of quiet before each drop (0 = none)")
     s.add_argument("--kick-min", type=float, default=0.85, help="kicks at least this strong get a small punch in drops")
     s.add_argument("--kick-gap", type=int, default=16, help="at least this many frames between kick punches")
+    s.add_argument("--style", help="follow a learned style profile (accent treatments, punch and flash rates)")
     s.set_defaults(fn=cmd_arrange)
 
     s = sub.add_parser("shots", help="list the shots inside a source video (to pick --in without crossing a cut)")
     s.add_argument("src")
     s.add_argument("--min", type=float, default=0.8, help="hide shots shorter than this (s)")
     s.set_defaults(fn=cmd_shots)
+
+    s = sub.add_parser("style", help="learn an editor's style from finished edits; show it")
+    s.add_argument("action", choices=["learn", "show", "list"])
+    s.add_argument("videos", nargs="*")
+    s.add_argument("--name", default="me")
+    s.add_argument("--add", action="store_true", help="add these edits to the existing profile")
+    s.set_defaults(fn=cmd_style)
+
+    s = sub.add_parser("ideas", help="creative moves per song part that fit the footage, with commands")
+    s.add_argument("--style", help="style profile name (marks moves the editor rarely uses as new)")
+    s.add_argument("-n", type=int, default=3, help="ideas per part")
+    s.set_defaults(fn=cmd_ideas)
+
+    s = sub.add_parser("cutplan", help="where to cut, following a learned style (cut rate, hits, shot length)")
+    s.add_argument("--style", required=True)
+    s.set_defaults(fn=cmd_cutplan)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--render", help="also draw how strongly effects change each frame in this render")

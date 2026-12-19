@@ -152,10 +152,14 @@ def shot_bounds(cuts, a, b):
 def remap_table(effects, cuts, f0, f1):
     """Float source frame (on the plain timeline) for every output frame in [f0, f1).
     Returns None when no speed ramp touches the range."""
-    vel = [e for e in effects if e["type"] == "velocity" and e["frame"] < f1 and e["frame"] + e["len"] > f0]
+    vel = [e for e in effects if e["type"] in ("velocity", "freeze") and e["frame"] < f1 and e["frame"] + e["len"] > f0]
     if not vel:
         return None
     g = np.arange(f0, f1, dtype=np.float64)
+    for e in [x for x in vel if x["type"] == "freeze"]:
+        for f in range(max(e["frame"], f0), min(e["frame"] + e["len"], f1)):
+            g[f - f0] = e["frame"]
+    vel = [e for e in vel if e["type"] == "velocity"]
     for e in vel:
         a, b = e["frame"], e["frame"] + e["len"]
         s = min(1.0, max(0.0, e.get("s", 1.0)))

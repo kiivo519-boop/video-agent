@@ -1,0 +1,619 @@
+{
+ "name": "killer",
+ "edits": [
+  "user_cut.mp4"
+ ],
+ "seconds": 19.8,
+ "beat_s": 0.308,
+ "cuts": {
+  "per_s": 2.28,
+  "by_part": {
+   "intro": {
+    "seconds": 1.3666666666666667,
+    "cuts": 0,
+    "cuts_per_s": 0.0
+   },
+   "build": {
+    "seconds": 2.3666666666666667,
+    "cuts": 0,
+    "cuts_per_s": 0.0
+   },
+   "drop": {
+    "seconds": 16.066666666666666,
+    "cuts": 45,
+    "cuts_per_s": 2.8
+   }
+  },
+  "on_hit": {
+   "drop": 0.02,
+   "accent": 0.02,
+   "kick": 0.53,
+   "snare": 0.42,
+   "off_beat": 0.0
+  },
+  "mean_offset_frames": -0.22,
+  "median_shot_frames": 9,
+  "shot_beats": {
+   "1.0": 24,
+   "0.5": 6,
+   "1.5": 5,
+   "2.0": 4,
+   "0.0": 2,
+   "2.5": 1
+  }
+ },
+ "flashes_per_10s": 1.52,
+ "flash_on": {
+  "drop": 0,
+  "accent": 0,
+  "kick": 2,
+  "snare": 1
+ },
+ "zooms_per_10s": 7.59,
+ "shake_share": 0.074,
+ "color": {
+  "saturation": 0.509,
+  "bw_share": 0.0
+ },
+ "on_drop": {
+  "cut": 1.0,
+  "flash": 0.0,
+  "zoom": 0.0,
+  "shake": 0.0
+ },
+ "on_accent": {
+  "cut": 0.1,
+  "flash": 0.0,
+  "zoom": 0.2,
+  "shake": 0.7
+ },
+ "summary": [
+  "Склейки: 2.28 в секунду; на бочку 53%, малый 42%, дропы 2%, акценты 2%; мимо ударов 0%.",
+  "В среднем склейка на 0.2 кадра раньше удара.",
+  "Сцены: обычно 9 кадров; чаще всего 1 дол. x24, 0.5 дол. x6, 1.5 дол. x5 (доля = 0.308 с).",
+  "Частота склеек по частям: вступление 0.0/с, нагнетание 0.0/с, дроп 2.8/с.",
+  "На дропе: склейка 100%, вспышка 0%, зум 0%, тряска 0%.",
+  "На акцентах: склейка 10%, вспышка 0%, зум 20%, тряска 70%.",
+  "Вспышки 1.52 на 10 с; резкие зумы 7.59 на 10 с (вместе с движением камеры в самих исходниках); тряска в 7% кадров.",
+  "Цвет: насыщенность 0.509, ч/б 0% кадров."
+ ],
+ "_analyses": [
+  {
+   "video": "user_cut.mp4",
+   "fps": 30.0,
+   "frames": 593,
+   "beat_s": 0.308,
+   "sections": [
+    {
+     "kind": "intro",
+     "f0": 0,
+     "f1": 41
+    },
+    {
+     "kind": "build",
+     "f0": 41,
+     "f1": 112
+    },
+    {
+     "kind": "drop",
+     "f0": 112,
+     "f1": 594
+    }
+   ],
+   "cuts": [
+    {
+     "frame": 113,
+     "part": "drop",
+     "hit": "drop",
+     "off": 1
+    },
+    {
+     "frame": 130,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 136,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 144,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 154,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 177,
+     "part": "drop",
+     "hit": "kick",
+     "off": 1
+    },
+    {
+     "frame": 187,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 198,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 212,
+     "part": "drop",
+     "hit": "snare",
+     "off": 1
+    },
+    {
+     "frame": 217,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 225,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 241,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 250,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 257,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 265,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 298,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 305,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 313,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 321,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 328,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 336,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 346,
+     "part": "drop",
+     "hit": "kick",
+     "off": 1
+    },
+    {
+     "frame": 360,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 376,
+     "part": "drop",
+     "hit": "kick",
+     "off": -1
+    },
+    {
+     "frame": 382,
+     "part": "drop",
+     "hit": "kick",
+     "off": 1
+    },
+    {
+     "frame": 388,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 408,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 416,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 418,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 436,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 438,
+     "part": "drop",
+     "hit": "kick",
+     "off": -2
+    },
+    {
+     "frame": 447,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 455,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 467,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 478,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 495,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 503,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 508,
+     "part": "drop",
+     "hit": "kick",
+     "off": 1
+    },
+    {
+     "frame": 518,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 528,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    },
+    {
+     "frame": 538,
+     "part": "drop",
+     "hit": "snare",
+     "off": 0
+    },
+    {
+     "frame": 545,
+     "part": "drop",
+     "hit": "snare",
+     "off": -1
+    },
+    {
+     "frame": 555,
+     "part": "drop",
+     "hit": "snare",
+     "off": 1
+    },
+    {
+     "frame": 583,
+     "part": "drop",
+     "hit": "accent",
+     "off": 0
+    },
+    {
+     "frame": 588,
+     "part": "drop",
+     "hit": "kick",
+     "off": 0
+    }
+   ],
+   "shots": [
+    113,
+    17,
+    6,
+    8,
+    10,
+    23,
+    10,
+    11,
+    14,
+    5,
+    8,
+    16,
+    9,
+    7,
+    8,
+    33,
+    7,
+    8,
+    8,
+    7,
+    8,
+    10,
+    14,
+    16,
+    6,
+    6,
+    20,
+    8,
+    2,
+    18,
+    2,
+    9,
+    8,
+    12,
+    11,
+    17,
+    8,
+    5,
+    10,
+    10,
+    10,
+    7,
+    10,
+    28,
+    5,
+    5
+   ],
+   "flashes": [
+    {
+     "frame": 130,
+     "part": "drop",
+     "hit": "kick"
+    },
+    {
+     "frame": 154,
+     "part": "drop",
+     "hit": "kick"
+    },
+    {
+     "frame": 250,
+     "part": "drop",
+     "hit": "snare"
+    }
+   ],
+   "zooms": [
+    {
+     "frame": 124,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "in"
+    },
+    {
+     "frame": 145,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "out"
+    },
+    {
+     "frame": 151,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "in"
+    },
+    {
+     "frame": 166,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "out"
+    },
+    {
+     "frame": 353,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "out"
+    },
+    {
+     "frame": 424,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "in"
+    },
+    {
+     "frame": 453,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "out"
+    },
+    {
+     "frame": 471,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "out"
+    },
+    {
+     "frame": 477,
+     "part": "drop",
+     "hit": "kick",
+     "dir": "out"
+    },
+    {
+     "frame": 510,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "out"
+    },
+    {
+     "frame": 532,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "in"
+    },
+    {
+     "frame": 557,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "out"
+    },
+    {
+     "frame": 566,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "out"
+    },
+    {
+     "frame": 572,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "in"
+    },
+    {
+     "frame": 577,
+     "part": "drop",
+     "hit": "snare",
+     "dir": "out"
+    }
+   ],
+   "shake_frames": 44,
+   "sat_mean": 0.509,
+   "bw_share": 0.0,
+   "luma_mean": 0.159,
+   "drops": [
+    {
+     "frame": 112,
+     "cut": true,
+     "flash": false,
+     "zoom": false,
+     "shake": false
+    }
+   ],
+   "accents": [
+    {
+     "frame": 2,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": true
+    },
+    {
+     "frame": 125,
+     "cut": false,
+     "flash": false,
+     "zoom": true,
+     "shake": true
+    },
+    {
+     "frame": 163,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": true
+    },
+    {
+     "frame": 236,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": false
+    },
+    {
+     "frame": 294,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": false
+    },
+    {
+     "frame": 363,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": false
+    },
+    {
+     "frame": 422,
+     "cut": false,
+     "flash": false,
+     "zoom": true,
+     "shake": true
+    },
+    {
+     "frame": 485,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": true
+    },
+    {
+     "frame": 548,
+     "cut": false,
+     "flash": false,
+     "zoom": false,
+     "shake": true
+    },
+    {
+     "frame": 583,
+     "cut": true,
+     "flash": false,
+     "zoom": false,
+     "shake": true
+    }
+   ]
+  }
+ ]
+}
