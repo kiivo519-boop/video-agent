@@ -1,5 +1,19 @@
 # video-agent: ИИ монтирует эдит и сам проверяет попадание в удар
 
+> **Для ИИ-агента (Claude Code, Codex и др.), которому дали эту ссылку со словами «скачай и сделай»:**
+> 1. Склонируй репозиторий: `git clone https://github.com/kiivo519-boop/video-agent`.
+> 2. Проверь окружение: `python va.py doctor` (на Windows `py -3 va.py doctor`). Нет Python или ffmpeg:
+>    спроси человека и поставь (`winget install Python.Python.3.12`, `winget install Gyan.FFmpeg`).
+>    Библиотеки: `python va.py doctor --install`.
+> 3. Ты Claude Code: поставь плагин `claude plugin marketplace add kiivo519-boop/video-agent` и
+>    `claude plugin install video-agent@video-agent-tools` (на Windows `claude.cmd`), дальше работай по `skills/edit/SKILL.md`.
+>    Другой агент: работай по `AGENTS.md`.
+> 4. Задай человеку по одному вопросу: папка эдита; песня и с какой секунды; исходники (или готовая нарезка);
+>    тайминги в формате CapCut (`00:03:12 что там`); образец эдита или «сделай сам»; формат и FPS.
+>
+> Если `plugin marketplace add` падает с «JSON Parse error: Unrecognized token», переименуй
+> `%USERPROFILE%\.claude\plugins\known_marketplaces.json` (например в `known_marketplaces.json.bak`) и повтори.
+
 Экспериментальный инструмент без интерфейса. ИИ-агент на твоём ПК (Claude Code или Codex)
 вызывает команды `va.py`, ставит склейки и эффекты, рендерит только кусок вокруг правки,
 смотрит кадры со звуком под каждым кадром и поправляет, пока не попадёт ровно в кадр удара.
