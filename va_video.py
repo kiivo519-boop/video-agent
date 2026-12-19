@@ -1,0 +1,303 @@
+"""Video side: probe, frame-exact decode, cut/flash detection, effects, rendering.
+
+Frame f of the edit is shown from time f/fps to (f+1)/fps. Everything here
+counts in frames so nothing drifts by rounding seconds.
+
+Change detection follows the idea in Freefall's capture/gate.py (MIT): shrink
+each frame to a tiny gray thumbnail and compare mean absolute difference; only
+frames that really changed are worth a model's attention.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+
+import numpy as np
+
+THUMB = (64, 36)
+
+
+def probe(path: str) -> dict:
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                   "stream=codec_type,width,height,r_frame_rate,nb_frames,duration:format=duration",
+                                   "-of", "json", path])
+    j = json.loads(out)
+    v = next((s for s in j.get("streams", []) if s.get("codec_type") == "video"), None)
+    a = next((s for s in j.get("streams", []) if s.get("codec_type") == "audio"), None)
+    res = {"has_audio": a is not None, "duration": float(j.get("format", {}).get("duration", 0) or 0)}
+    if v:
+        n, d = map(int, v["r_frame_rate"].split("/"))
+        res.update(width=int(v["width"]), height=int(v["height"]), fps=n / d if d else 30.0)
+        if v.get("duration"):
+            res["video_duration"] = float(v["duration"])
+    return res
+
+
+def decode(path: str, fps: float, w: int, h: int, start_s: float = 0.0, nframes: int | None = None,
+           fit: str = "cover", speed: float = 1.0):
+    """Yield RGB frames (h, w, 3 uint8) at exactly `fps`, starting at source time start_s."""
+    if fit == "cover":
+        sc = f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+    else:
+        sc = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+    vf = (f"setpts=PTS/{speed}," if speed != 1.0 else "") + f"fps={fps}," + sc + ",setsar=1"
+    cmd = ["ffmpeg", "-v", "error"]
+    if start_s > 0:
+        cmd += ["-ss", f"{start_s:.6f}"]
+    cmd += ["-i", path, "-an", "-vf", vf]
+    if nframes is not None:
+        cmd += ["-frames:v", str(int(nframes))]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+    size = w * h * 3
+    got = 0
+    last = None
+    try:
+        while nframes is None or got < nframes:
+            buf = p.stdout.read(size)
+            if len(buf) < size:
+                break
+            last = np.frombuffer(buf, np.uint8).reshape(h, w, 3)
+            got += 1
+            yield last
+    finally:
+        p.stdout.close()
+        p.wait()
+    # source too short: hold the last frame so the timeline never shifts
+    if nframes is not None and last is not None:
+        while got < nframes:
+            got += 1
+            yield last
+
+
+def thumb_gray(img):
+    import cv2
+    g = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    return cv2.resize(g, THUMB, interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def frame_stats(path: str, fps: float | None = None):
+    """Per-frame stats of a finished video: luma, change vs previous, colour-hist distance."""
+    import cv2
+    info = probe(path)
+    fps = fps or info["fps"]
+    w, h = 160, max(2, int(round(160 * info["height"] / info["width"] / 2)) * 2)
+    stats = []
+    prev = None
+    prev_hist = None
+    for i, fr in enumerate(decode(path, fps, w, h, fit="pad")):
+        th = thumb_gray(fr)
+        hsv = cv2.cvtColor(fr, cv2.COLOR_RGB2HSV)
+        hist = cv2.calcHist([hsv], [0, 1], None, [16, 8], [0, 180, 0, 256])
+        cv2.normalize(hist, hist)
+        diff = 255.0 if prev is None else float(np.abs(th - prev).mean())
+        hd = 1.0 if prev_hist is None else float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_BHATTACHARYYA))
+        stats.append({"frame": i, "luma": round(float(th.mean()) / 255, 3), "diff": round(diff, 2),
+                      "hist": round(hd, 3), "sat": round(float(hsv[..., 1].mean()) / 255, 3)})
+        prev, prev_hist = th, hist
+    return stats, fps
+
+
+def detect_cuts(stats):
+    """Hard cuts and flashes from per-frame stats.
+
+    Cut: big change that is not just brightness (colour histogram changes too).
+    Flash: brightness jumps up (or down) for a few frames and comes back.
+    """
+    d = np.array([s["diff"] for s in stats], dtype=float)
+    hd = np.array([s["hist"] for s in stats], dtype=float)
+    lu = np.array([s["luma"] for s in stats], dtype=float)
+    cuts, flashes = [], []
+    n = len(stats)
+    for i in range(1, n):
+        lo, hi = max(1, i - 8), min(n, i + 9)
+        neigh = np.median(np.r_[d[lo:i], d[i + 1:hi]]) if hi - lo > 1 else 0
+        jump = lu[i] - lu[i - 1]
+        if abs(jump) > 0.18:
+            flashes.append({"frame": i, "luma_jump": round(float(jump), 3)})
+        if d[i] > max(14.0, 3.0 * neigh) and hd[i] > 0.25:
+            # a cut into a flash frame shows as a flash; keep it as a cut only if colours changed
+            cuts.append({"frame": i, "diff": round(float(d[i]), 1), "hist": round(float(hd[i]), 3)})
+    return cuts, flashes
+
+
+# ----------------------------------------------------------------------------- effects
+
+EFFECTS = {
+    # name: (default length in frames, help)
+    "flash": (5, "white flash that fades"),
+    "blackflash": (4, "black flash that fades"),
+    "zoom": (6, "zoom punch: jumps in, eases back"),
+    "shake": (8, "camera shake that settles"),
+    "rgb": (6, "RGB split: colour channels pulled apart"),
+    "strobe": (6, "blinking white/black every other frame"),
+    "invert": (3, "inverted colours"),
+    "bw": (15, "black and white, fades back to colour in the last quarter"),
+    "blur": (5, "zoom blur burst"),
+}
+PRESETS = {
+    "drop": ["flash", "zoom", "shake", "rgb"],
+    "hit": ["zoom", "rgb"],
+    "accent": ["flash", "zoom"],
+}
+
+
+def _env(p, L, k=3.0):
+    """1 at the first frame, decays to ~0 at the end."""
+    if p < 0 or p >= L:
+        return 0.0
+    return math.exp(-k * p / max(1, L - 1)) * (1 - p / L) ** 0.5
+
+
+def _warp(img, z, rot, dx, dy):
+    import cv2
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), rot, z)
+    M[0, 2] += dx
+    M[1, 2] += dy
+    return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+
+def apply_effects(img, f, effects, fps):
+    """Apply all effects active at timeline frame f. Pure function of (img, f)."""
+    import cv2
+    out = img
+    h, w = img.shape[:2]
+    unit = min(w, h) / 720.0
+    for e in effects:
+        p = f - e["frame"]
+        L = e["len"]
+        if p < 0 or p >= L:
+            continue
+        s = e.get("s", 1.0)
+        t = e["type"]
+        env = _env(p, L)
+        if t == "flash":
+            a = min(1.0, s * env * 1.1)
+            out = (out.astype(np.float32) * (1 - a) + 255 * a).astype(np.uint8)
+        elif t == "blackflash":
+            a = min(1.0, s * env)
+            out = (out.astype(np.float32) * (1 - a)).astype(np.uint8)
+        elif t == "zoom":
+            out = _warp(out, 1 + 0.18 * s * env, 0, 0, 0)
+        elif t == "shake":
+            rng = np.random.default_rng(1000 * e.get("seed", 7) + p)
+            amp = 22 * unit * s * env
+            out = _warp(out, 1 + 0.04 * s * env, float(rng.uniform(-2, 2) * s * env),
+                        float(rng.uniform(-1, 1) * amp), float(rng.uniform(-1, 1) * amp))
+        elif t == "rgb":
+            sh = int(round(14 * unit * s * env))
+            if sh:
+                r = np.roll(out[..., 0], -sh, axis=1)
+                b = np.roll(out[..., 2], sh, axis=1)
+                out = np.dstack([r, out[..., 1], b])
+        elif t == "strobe":
+            mode = e.get("mode", "white")
+            if p % 2 == 0:
+                if mode == "black":
+                    out = (out * (1 - 0.9 * s)).astype(np.uint8)
+                elif mode == "invert":
+                    out = 255 - out
+                else:
+                    out = (out.astype(np.float32) * (1 - 0.85 * s) + 255 * 0.85 * s).astype(np.uint8)
+        elif t == "invert":
+            out = 255 - out
+        elif t == "bw":
+            g = cv2.cvtColor(out, cv2.COLOR_RGB2GRAY)
+            g = np.dstack([g, g, g])
+            fade = 1.0 if p < 0.75 * L else max(0.0, (L - p) / (0.25 * L))
+            a = min(1.0, s) * fade
+            out = (out.astype(np.float32) * (1 - a) + g.astype(np.float32) * a).astype(np.uint8)
+        elif t == "blur":
+            acc = out.astype(np.float32)
+            n = 6
+            for k in range(1, n):
+                acc += _warp(out, 1 + 0.025 * k * s * env, 0, 0, 0).astype(np.float32)
+            out = (acc / n).astype(np.uint8)
+    return out
+
+
+# ----------------------------------------------------------------------------- frame source
+
+class FrameSource:
+    """Gives the edit's frames [f0, f1) before effects: either a base video or a cut list."""
+
+    def __init__(self, proj: dict, w: int, h: int):
+        self.p = proj
+        self.w, self.h = w, h
+        self.fps = proj["fps"]
+
+    def frames(self, f0: int, f1: int):
+        p = self.p
+        fps = self.fps
+        if p.get("base"):
+            yield from decode(p["base"], fps, self.w, self.h, start_s=f0 / fps, nframes=f1 - f0)
+            return
+        pos = 0
+        f = f0
+        for c in p.get("clips", []):
+            c_end = c["until"]
+            if c_end <= f:
+                pos = c_end
+                continue
+            if pos >= f1:
+                break
+            a, b = max(f, pos), min(f1, c_end)
+            sp = c.get("speed", 1.0)
+            src_t = c["in"] + (a - pos) / fps * sp
+            yield from decode(c["src"], fps, self.w, self.h, start_s=src_t, nframes=b - a, speed=sp)
+            f = b
+            pos = c_end
+        while f < f1:   # past the last clip: black
+            f += 1
+            yield np.zeros((self.h, self.w, 3), np.uint8)
+
+
+def total_frames(proj):
+    if proj.get("base"):
+        info = probe(proj["base"])
+        return int(round(info.get("video_duration", info["duration"]) * proj["fps"]))
+    clips = proj.get("clips", [])
+    return clips[-1]["until"] if clips else 0
+
+
+def render_video_only(proj, f0, f1, out_path, w, h, crf=18, preset="veryfast"):
+    enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                            "-s", f"{w}x{h}", "-r", str(proj["fps"]), "-i", "-",
+                            "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
+                            "-an", out_path + ".part.mp4"], stdin=subprocess.PIPE)
+    effects = proj.get("effects", [])
+    n = 0
+    for k, fr in enumerate(FrameSource(proj, w, h).frames(f0, f1)):
+        enc.stdin.write(np.ascontiguousarray(apply_effects(fr, f0 + k, effects, proj["fps"])).tobytes())
+        n += 1
+    enc.stdin.close()
+    if enc.wait() != 0:
+        raise RuntimeError("ffmpeg encode failed")
+    os.replace(out_path + ".part.mp4", out_path)   # a power cut never leaves a half file under the real name
+    return n
+
+
+def audio_args(proj, f0, f1):
+    """ffmpeg input args for the audio that belongs to frames [f0, f1)."""
+    fps = proj["fps"]
+    if proj.get("music"):
+        m = proj["music"]
+        return ["-ss", f"{m.get('start', 0.0) + f0 / fps:.6f}", "-t", f"{(f1 - f0) / fps:.6f}", "-i", m["path"]]
+    if proj.get("base") and probe(proj["base"])["has_audio"]:
+        return ["-ss", f"{f0 / fps:.6f}", "-t", f"{(f1 - f0) / fps:.6f}", "-i", proj["base"]]
+    return None
+
+
+def mux(video_path, proj, f0, f1, out_path):
+    aa = audio_args(proj, f0, f1)
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", video_path]
+    if aa:
+        cmd += aa + ["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    else:
+        cmd += ["-c", "copy"]
+    cmd += [out_path + ".part.mp4"]
+    subprocess.run(cmd, check=True)
+    os.replace(out_path + ".part.mp4", out_path)

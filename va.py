@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""va: a frame-exact edit tool that an AI coding agent (Claude Code, Codex) drives
+from the command line. The agent makes one edit, renders only the piece around it,
+looks at the frames and the sound drawn under them, and fixes it.
+
+Run `python va.py help` for the commands. Everything is saved after every command,
+so a power cut loses nothing: run the same command again and it carries on.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import va_audio  # noqa: E402
+import va_video  # noqa: E402
+
+PROJ = "project.json"
+
+
+# ----------------------------------------------------------------------------- project file
+
+def proj_dir(args):
+    d = os.path.abspath(getattr(args, "project", None) or os.environ.get("VA_PROJECT") or ".")
+    return d
+
+
+def _abs(d, p):
+    return p if os.path.isabs(p) else os.path.normpath(os.path.join(d, p))
+
+
+def _rel(d, p):
+    p = os.path.abspath(p)
+    try:
+        r = os.path.relpath(p, d)
+        return p if r.startswith("..") else r
+    except ValueError:  # other drive on Windows
+        return p
+
+
+def load(d):
+    path = os.path.join(d, PROJ)
+    if not os.path.exists(path):
+        sys.exit(f"No {PROJ} in {d}. Start with: python va.py new --project {d} --music SONG")
+    with open(path, encoding="utf-8") as f:
+        p = json.load(f)
+    p["_dir"] = d
+    for k in ("base",):
+        if p.get(k):
+            p[k] = _abs(d, p[k])
+    if p.get("music"):
+        p["music"]["path"] = _abs(d, p["music"]["path"])
+    pos = 0
+    if p.get("base"):
+        p["_base_cuts"] = base_cuts(p)
+    for c in p.get("clips", []):
+        c["src"] = _abs(d, c["src"])
+        c["start"] = pos
+        pos = c["until"]
+    return p
+
+
+def base_cuts(p):
+    """Cuts already inside a finished base video (cached), so looks can show them."""
+    cache = os.path.join(p["_dir"], "cache")
+    key = va_audio.file_key(p["base"], p["fps"], "cuts1")
+    path = os.path.join(cache, f"cuts_{key}.json")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return set(json.load(f))
+    stats, _ = va_video.frame_stats(p["base"], p["fps"])
+    cuts, _ = va_video.detect_cuts(stats)
+    os.makedirs(cache, exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump([c["frame"] for c in cuts], f)
+    os.replace(path + ".tmp", path)
+    return {c["frame"] for c in cuts}
+
+
+def save(p, note):
+    d = p["_dir"]
+    q = json.loads(json.dumps({k: v for k, v in p.items() if not k.startswith("_")}))
+    if q.get("base"):
+        q["base"] = _rel(d, q["base"])
+    if q.get("music"):
+        q["music"]["path"] = _rel(d, q["music"]["path"])
+    for c in q.get("clips", []):
+        c["src"] = _rel(d, c["src"])
+        c.pop("start", None)
+    path = os.path.join(d, PROJ)
+    hist = os.path.join(d, ".history")
+    os.makedirs(hist, exist_ok=True)
+    if os.path.exists(path):
+        n = len(glob.glob(os.path.join(hist, "*.json")))
+        shutil.copy2(path, os.path.join(hist, f"{n:05d}.json"))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(q, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    with open(os.path.join(d, "edits.log"), "a", encoding="utf-8") as f:
+        f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}  {note}\n")
+
+
+def next_id(p, prefix, key):
+    n = 1 + max([int(x["id"][1:]) for x in p.get(key, []) if x["id"][1:].isdigit()] or [0])
+    return f"{prefix}{n}"
+
+
+def hits(p):
+    src, start = audio_src(p)
+    if not src:
+        sys.exit("Project has no sound (no --music and no --base).")
+    dur = None
+    if p.get("music") and p["music"].get("dur"):
+        dur = p["music"]["dur"]
+    return va_audio.cached_analyze(src, p["fps"], start, dur, os.path.join(p["_dir"], "cache"))
+
+
+def audio_src(p):
+    if p.get("music"):
+        return p["music"]["path"], float(p["music"].get("start", 0.0))
+    if p.get("base"):
+        return p["base"], 0.0
+    return None, 0.0
+
+
+# ----------------------------------------------------------------------------- time parsing + snapping
+
+def parse_frame(p, s):
+    """'3.9' seconds, 'f117' frame, '3.9s' seconds, 'e4' = frame of effect e4, 'c2' = cut into clip c2."""
+    s = str(s).strip()
+    fps = p["fps"]
+    if s.startswith("f") and s[1:].lstrip("-").isdigit():
+        return int(s[1:])
+    if s[:1] in ("e", "c") and s[1:].isdigit():
+        for e in p.get("effects", []) + p.get("clips", []):
+            if e["id"] == s:
+                return e.get("frame", e.get("start"))
+        sys.exit(f"No item {s}")
+    return int(round(float(s.rstrip("s")) * fps))
+
+
+SNAP_KINDS = {
+    "kick": ["kick"], "snare": ["snare"], "hat": ["hat"], "accent": ["accent"], "drop": ["drop"],
+    "beat": ["beat"], "onset": ["onset"], "any": ["kick", "snare", "accent", "drop", "onset"],
+    "strong": ["accent", "drop"],
+}
+
+
+def snap(p, frame, kind, window, min_s=0.0):
+    if not kind or kind == "none":
+        return frame, None
+    ev = hits(p)["events"]
+    t = frame / p["fps"]
+    e = va_audio.nearest(ev, t, SNAP_KINDS.get(kind, [kind]), min_s)
+    if e is None or abs(e["t"] - t) > window:
+        near = f"nearest {kind}: {e['t']:.3f}s (f{e['frame']})" if e else f"no {kind} found"
+        sys.exit(f"Nothing to snap to within {window}s of {t:.3f}s; {near}. Use a bigger --window or another --snap.")
+    return e["frame"], e
+
+
+# ----------------------------------------------------------------------------- commands
+
+def cmd_new(a):
+    d = proj_dir(a)
+    os.makedirs(d, exist_ok=True)
+    if os.path.exists(os.path.join(d, PROJ)) and not a.force:
+        sys.exit(f"{PROJ} already exists in {d} (use --force to replace)")
+    w, h = map(int, a.size.lower().split("x"))
+    p = {"version": 1, "fps": a.fps, "size": [w, h], "effects": [], "clips": [], "_dir": d}
+    if a.music:
+        p["music"] = {"path": os.path.abspath(a.music), "start": a.music_start}
+        if a.music_dur:
+            p["music"]["dur"] = a.music_dur
+    if a.base:
+        p["base"] = os.path.abspath(a.base)
+        info = va_video.probe(a.base)
+        if a.size == "auto":
+            pass
+    save(p, "new project")
+    print(f"Project ready: {os.path.join(d, PROJ)}  fps={a.fps} size={w}x{h}")
+    print("Next: python va.py hits   (list the hits of the music, frame by frame)")
+
+
+def cmd_hits(a):
+    if a.file:
+        res = va_audio.analyze(a.file, a.fps or va_video.probe(a.file).get("fps", 30.0), a.start or 0.0, a.dur)
+        fps = res["fps"]
+    else:
+        p = load(proj_dir(a))
+        res = hits(p)
+        fps = p["fps"]
+    kinds = a.kinds.split(",") if a.kinds else ["drop", "accent", "kick", "snare"]
+    t0 = a.frm or 0.0
+    t1 = a.to or 1e9
+    rows = [e for e in res["events"] if e["kind"] in kinds and t0 <= e["t"] <= t1 and e["s"] >= a.min]
+    if a.json:
+        print(json.dumps({"tempo_bpm": res["tempo_bpm"], "fps": fps, "events": rows}, ensure_ascii=False))
+        return
+    print(f"fps {fps}  tempo ~{res['tempo_bpm']} BPM (may be half/double)  length {res['duration']}s")
+    print("frame   time(s)  kind    strength  where-in-frame(-0.5..0.5)")
+    for e in rows:
+        extra = ""
+        if "loud_x" in e:
+            extra = f"  louder x{e['loud_x']}"
+        if "energy_x" in e:
+            extra = f"  energy x{e['energy_x']} bass x{e.get('bass_x')}"
+        print(f"f{e['frame']:<6} {e['t']:8.3f}  {e['kind']:<7} {e['s']:.2f}      {e['sub']:+.2f}{extra}")
+    print(f"{len(rows)} rows. Drops and accents are the moments for big effects; kicks for cuts and small punches.")
+
+
+def cmd_clip(a):
+    p = load(proj_dir(a))
+    clips = p.setdefault("clips", [])
+    if a.action == "list":
+        for c in clips:
+            print(f"{c['id']}: f{c['start']}-f{c['until']} ({(c['until'] - c['start']) / p['fps']:.3f}s)  "
+                  f"{os.path.basename(c['src'])} in={c['in']:.3f}s speed={c.get('speed', 1.0)}"
+                  + (f"  snapped to {c['snap']}" if c.get("snap") else ""))
+        if not clips:
+            print("No clips. Add one: python va.py clip add VIDEO --in 12.3 --until 3.74 --snap drop")
+        return
+    if a.action == "add":
+        if p.get("base"):
+            sys.exit("This project edits a finished video (--base); clips are for building a cut.")
+        start = clips[-1]["until"] if clips else 0
+        until = parse_frame(p, a.until)
+        until, e = snap(p, until, a.snap, a.window, a.min)
+        until += a.shift
+        if until <= start:
+            sys.exit(f"Clip would end at f{until}, not after its start f{start}.")
+        c = {"id": next_id(p, "c", "clips"), "src": os.path.abspath(a.src), "in": a.inp, "until": until}
+        if a.speed != 1.0:
+            c["speed"] = a.speed
+        if e:
+            c["snap"] = f"{e['kind']} {e['t']:.3f}s"
+        if a.note:
+            c["note"] = a.note
+        clips.append(c)
+        save(p, f"clip add {c}")
+        print(f"{c['id']}: f{start}-f{until} ({(until - start) / p['fps']:.3f}s), next cut at f{until} = {until / p['fps']:.3f}s"
+              + (f", on {e['kind']} at {e['t']:.3f}s" if e else ""))
+        print(f"Check it: python va.py look {c['id']}" if len(clips) > 1 else f"Check the cut: python va.py look f{until}")
+        return
+    c = next((x for x in clips if x["id"] == a.id), None)
+    if not c:
+        sys.exit(f"No clip {a.id}")
+    if a.action == "rm":
+        clips.remove(c)
+        save(p, f"clip rm {a.id}")
+        print(f"Removed {a.id}. Later clips moved earlier; check with: python va.py clip list")
+    elif a.action == "set":
+        if a.until is not None:
+            u = parse_frame(p, a.until)
+            u, e = snap(p, u, a.snap, a.window, a.min)
+            c["until"] = u + a.shift
+            if e:
+                c["snap"] = f"{e['kind']} {e['t']:.3f}s"
+        elif a.shift:
+            c["until"] += a.shift
+        if a.inp is not None:
+            c["in"] = a.inp
+        if a.speed is not None:
+            c["speed"] = a.speed
+        save(p, f"clip set {c}")
+        print(f"{c['id']}: ends at f{c['until']} = {c['until'] / p['fps']:.3f}s, in={c['in']}")
+
+
+def cmd_fx(a):
+    if a.action == "types":
+        for k, (L, h) in va_video.EFFECTS.items():
+            print(f"{k:<11} {L:>2} frames  {h}")
+        for k, v in va_video.PRESETS.items():
+            print(f"{k:<11} preset = {' + '.join(v)}")
+        return
+    p = load(proj_dir(a))
+    fx = p.setdefault("effects", [])
+    if a.action == "list":
+        for e in sorted(fx, key=lambda x: x["frame"]):
+            print(f"{e['id']}: {e['type']:<10} f{e['frame']} ({e['frame'] / p['fps']:.3f}s) len {e['len']}f  s={e.get('s', 1.0)}"
+                  + (f"  snapped to {e['snap']}" if e.get("snap") else "") + (f"  [{e['note']}]" if e.get("note") else ""))
+        if not fx:
+            print("No effects. Add one: python va.py fx add drop --at 3.74 --snap drop")
+        return
+    if a.action == "add":
+        types = va_video.PRESETS.get(a.type, [a.type])
+        for t in types:
+            if t not in va_video.EFFECTS:
+                sys.exit(f"Unknown effect {t}. See: python va.py fx types")
+        f = parse_frame(p, a.at)
+        f, e = snap(p, f, a.snap, a.window, a.min)
+        f += a.shift
+        ids = []
+        for t in types:
+            x = {"id": next_id(p, "e", "effects"), "type": t, "frame": f,
+                 "len": a.len or va_video.EFFECTS[t][0], "s": a.s}
+            if a.mode:
+                x["mode"] = a.mode
+            if e:
+                x["snap"] = f"{e['kind']} {e['t']:.3f}s"
+            if a.note:
+                x["note"] = a.note
+            if len(types) > 1:
+                x["group"] = a.type
+            fx.append(x)
+            ids.append(x["id"])
+        save(p, f"fx add {a.type} at f{f} -> {ids}")
+        print(f"{', '.join(ids)}: {a.type} at f{f} = {f / p['fps']:.3f}s"
+              + (f" (on {e['kind']} at {e['t']:.3f}s, sound lands {e['sub']:+.2f} of a frame from frame start)" if e else ""))
+        print(f"Check it: python va.py look {ids[0]}")
+        return
+    sel = [e for e in fx if e["id"] in a.id.split(",") or e.get("group_id") == a.id]
+    if not sel:
+        sys.exit(f"No effect {a.id}")
+    if a.action == "rm":
+        for e in sel:
+            fx.remove(e)
+        save(p, f"fx rm {a.id}")
+        print(f"Removed {a.id}")
+    elif a.action == "set":
+        for e in sel:
+            if a.at is not None:
+                f = parse_frame(p, a.at)
+                f, ev = snap(p, f, a.snap, a.window, a.min)
+                e["frame"] = f + a.shift
+                if ev:
+                    e["snap"] = f"{ev['kind']} {ev['t']:.3f}s"
+            elif a.shift:
+                e["frame"] += a.shift
+            if a.len:
+                e["len"] = a.len
+            if a.s is not None:
+                e["s"] = a.s
+            if a.mode:
+                e["mode"] = a.mode
+        save(p, f"fx set {a.id}")
+        for e in sel:
+            print(f"{e['id']}: {e['type']} f{e['frame']} len {e['len']} s={e.get('s')}")
+
+
+def _plan_items(p):
+    items = [("cut " + c["id"], c["start"]) for c in p.get("clips", []) if c["start"] > 0]
+    seen = set()
+    for e in p.get("effects", []):
+        if (e["frame"], e.get("group")) in seen and e.get("group"):
+            continue
+        seen.add((e["frame"], e.get("group")))
+        items.append((f"fx {e['id']} {e.get('group') or e['type']}", e["frame"]))
+    return sorted(items, key=lambda x: x[1])
+
+
+def _offset_report(events, items, fps, kinds, window_f=8, min_s=0.0):
+    ev = [e for e in events if e["kind"] in kinds and e["s"] >= min_s]
+    out = []
+    for name, f in items:
+        best = min(ev, key=lambda e: abs(e["t"] * fps - f), default=None)
+        if best is None:
+            continue
+        off = f - best["t"] * fps   # in frames, + = picture late
+        fr_off = f - best["frame"]
+        if abs(off) > window_f:
+            verdict = "no hit near"
+        elif fr_off == 0:
+            verdict = "ON the hit"
+        elif abs(fr_off) == 1:
+            verdict = "1 frame " + ("late" if fr_off > 0 else "early")
+        else:
+            verdict = f"{abs(fr_off)} frames " + ("late" if fr_off > 0 else "early")
+        out.append({"item": name, "frame": f, "t": round(f / fps, 3), "hit": best["kind"], "hit_t": best["t"],
+                    "hit_frame": best["frame"], "off_frames": fr_off, "verdict": verdict})
+    return out
+
+
+def _chance(events, fps, kinds, n_frames, min_s=0.0):
+    """Average frames off if cuts were put on random frames: tells if a score is luck."""
+    import numpy as np
+    hf = np.array(sorted({e["frame"] for e in events if e["kind"] in kinds and e["s"] >= min_s}))
+    if not len(hf) or n_frames < 2:
+        return None
+    f = np.arange(n_frames)
+    i = np.clip(np.searchsorted(hf, f), 1, len(hf) - 1)
+    d = np.minimum(np.abs(f - hf[i - 1]), np.abs(f - hf[i]))
+    d = d[d <= 8]
+    return float(d.mean()), float((d == 0).mean())
+
+
+def _print_report(rows, title, chance=None):
+    print(title)
+    print("item                      frame   time     nearest hit          offset  verdict")
+    for r in rows:
+        print(f"{r['item']:<25} f{r['frame']:<6} {r['t']:7.3f}  {r['hit']:<7}{r['hit_t']:7.3f} f{r['hit_frame']:<5} "
+              f"{r['off_frames']:+4d}f   {r['verdict']}")
+    near = [r for r in rows if r["verdict"] != "no hit near"]
+    if near:
+        on = sum(1 for r in near if r["off_frames"] == 0)
+        one = sum(1 for r in near if abs(r["off_frames"]) <= 1)
+        mean = sum(abs(r["off_frames"]) for r in near) / len(near)
+        print(f"\n{len(near)} items near a hit: {on} exactly on it, {one} within 1 frame, "
+              f"average {mean:.2f} frames off ({mean * 1000 / 30:.0f} ms at 30 fps).")
+    if chance:
+        print(f"For comparison, cuts on random frames would be {chance[0]:.2f} frames off on average "
+              f"and exactly on a hit {chance[1] * 100:.0f}% of the time (these hits are that dense). "
+              f"Use --kinds accent,drop or --min 0.5 to judge only the big moments.")
+
+
+def cmd_check(a):
+    kinds = a.kinds.split(",") if a.kinds else ["kick", "snare", "accent", "drop"]
+    if a.video:
+        info = va_video.probe(a.video)
+        fps = a.fps or info["fps"]
+        print(f"Reading {os.path.basename(a.video)}: {info.get('width')}x{info.get('height')} {fps:g} fps ...")
+        import re
+        pdir = proj_dir(a)
+        m = re.search(r"render_f(\d+)-f\d+", os.path.basename(a.video))
+        f_off = a.start_frame if a.start_frame is not None else (int(m.group(1)) if m else 0)
+        if os.path.exists(os.path.join(pdir, PROJ)) and not a.music and not a.own_sound:
+            # same hit list the edit was planned with (strengths are comparable)
+            res = json.loads(json.dumps(hits(load(pdir))))
+            for e in res["events"]:
+                e["t"] = round(e["t"] - f_off / fps, 4)
+                e["frame"] -= f_off
+            print(f"Using the project's hit list (video starts at edit frame f{f_off}). "
+                  f"Add --own-sound to analyse the video's own sound instead.")
+        else:
+            res = va_audio.analyze(a.music or a.video, fps, a.music_start or 0.0, info["duration"])
+        stats, _ = va_video.frame_stats(a.video, fps)
+        cuts, flashes = va_video.detect_cuts(stats)
+        items = [(f"cut", c["frame"]) for c in cuts] + [(f"flash {fl['luma_jump']:+.2f}", fl["frame"]) for fl in flashes
+                                                          if fl["luma_jump"] > 0]
+        items.sort(key=lambda x: x[1])
+        rows = _offset_report(res["events"], items, fps, kinds, min_s=a.min)
+        if f_off:
+            for r in rows:   # show edit frames, not frames of this piece
+                r["frame"] += f_off
+                r["hit_frame"] += f_off
+                r["t"] = round(r["t"] + f_off / fps, 3)
+                r["hit_t"] = round(r["hit_t"] + f_off / fps, 4)
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False))
+            return
+        _print_report(rows, f"Cuts and flashes found in the picture vs hits in the sound ({len(cuts)} cuts, "
+                            f"{sum(1 for f in flashes if f['luma_jump'] > 0)} flashes):",
+                      _chance(res["events"], fps, kinds, len(stats), a.min))
+        return
+    p = load(proj_dir(a))
+    h = hits(p)
+    rows = _offset_report(h["events"], _plan_items(p), p["fps"], kinds, min_s=a.min)
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return
+    _print_report(rows, "Planned cuts and effects vs hits (from project.json, no render needed):",
+                  _chance(h["events"], p["fps"], kinds, int(h["duration"] * p["fps"]), a.min))
+    print("To check what the render really shows, render and run: python va.py check RENDERED.mp4")
+
+
+def cmd_look(a):
+    import va_look
+    d = proj_dir(a)
+    p = load(d)
+    target = a.at
+    center = parse_frame(p, target)
+    ev = hits(p)["events"]
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    stem = os.path.join(d, "looks", f"look_f{center:05d}")
+    rows = va_look.strip(p, ev, center, a.before, a.after, a.width, stem + ".png", stem + ".wav")
+    fps = p["fps"]
+    print(f"Picture: {stem}.png   Sound of this span: {stem}.wav")
+    print(f"Frames f{rows[0]['frame']}..f{rows[-1]['frame']} around f{center} ({center / fps:.3f}s), red box = f{center}")
+    print("frame  time    luma  change  hits                 effects   cut")
+    for r in rows:
+        mark = "<" if r["frame"] == center else " "
+        print(f"f{r['frame']:<5}{mark}{r['t']:6.3f}  {r['luma']:.2f}  {r['change']:6.1f}  {' '.join(r['hits']):<20} "
+              f"{','.join(r['fx']):<9} {','.join(r['cut_in'])}")
+    # automatic verdict for an effect or a cut at the centre
+    big = [r for r in rows if r["hits"]]
+    vis = max(rows[1:], key=lambda r: r["change"], default=None) if len(rows) > 1 else None
+    if vis:
+        strong = [r for r in rows if any(h.split("(")[0] in ("drop", "accent", "kick") for h in r["hits"])]
+        if strong:
+            near = min(strong, key=lambda r: abs(r["frame"] - vis["frame"]))
+            dfr = vis["frame"] - near["frame"]
+            v = "ON the hit" if dfr == 0 else f"{abs(dfr)} frame(s) {'late' if dfr > 0 else 'early'}"
+            print(f"\nBiggest picture change: f{vis['frame']} (change {vis['change']}). "
+                  f"Nearest strong hit: f{near['frame']} {', '.join(near['hits'])}. Picture is {v}.")
+    print("Open the picture to see it. In the lane under each frame: red=kick yellow=snare blue=hats; "
+          "a vertical line marks where inside the frame a hit falls.")
+
+
+def cmd_overview(a):
+    import va_look
+    d = proj_dir(a)
+    p = load(d)
+    ev = hits(p)["events"]
+    fps = p["fps"]
+    total = va_video.total_frames(p) or int(hits(p)["duration"] * fps)
+    f0 = parse_frame(p, a.frm) if a.frm else 0
+    f1 = parse_frame(p, a.to) if a.to else total
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    out = os.path.join(d, "looks", f"overview_f{f0}-f{f1}.png")
+    cuts = [c["start"] for c in p.get("clips", []) if c["start"] > 0] + sorted(p.get("_base_cuts", ()))
+    va_look.overview(p, ev, out, f0, f1, cuts, p.get("effects", []))
+    print(f"Picture: {out}")
+
+
+CHUNK = 60
+
+
+def _chunk_key(p, f0, f1, w, h):
+    rel = {"size": [w, h], "fps": p["fps"], "f": [f0, f1]}
+    if p.get("base"):
+        st = os.stat(p["base"])
+        rel["base"] = [p["base"], st.st_size, int(st.st_mtime)]
+    rel["clips"] = [c for c in p.get("clips", []) if c["until"] > f0 and c["start"] < f1]
+    for c in rel["clips"]:
+        st = os.stat(c["src"])
+        c["_m"] = [st.st_size, int(st.st_mtime)]
+    rel["fx"] = [e for e in p.get("effects", []) if e["frame"] < f1 and e["frame"] + e["len"] > f0]
+    return hashlib.sha1(json.dumps(rel, sort_keys=True, default=str).encode()).hexdigest()[:10]
+
+
+def cmd_render(a):
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    W, H = p["size"]
+    if a.preview:
+        W, H = int(W * a.preview / max(W, H)) // 2 * 2, int(H * a.preview / max(W, H)) // 2 * 2
+    total = va_video.total_frames(p)
+    if not total:
+        sys.exit("Nothing to render: no clips and no base video.")
+    f0 = parse_frame(p, a.frm) if a.frm else 0
+    f1 = min(total, parse_frame(p, a.to)) if a.to else total
+    cdir = os.path.join(d, "cache", "chunks")
+    os.makedirs(cdir, exist_ok=True)
+    parts = []
+    start = f0 - f0 % CHUNK
+    made = reused = 0
+    for c0 in range(start, f1, CHUNK):
+        c1 = min(c0 + CHUNK, total)
+        key = _chunk_key(p, c0, c1, W, H)
+        path = os.path.join(cdir, f"{W}x{H}_{c0:06d}_{key}.mp4")
+        if not os.path.exists(path):
+            va_video.render_video_only(p, c0, c1, path, W, H, crf=a.crf)
+            made += 1
+            print(f"  rendered f{c0}-f{c1 - 1}", flush=True)
+        else:
+            reused += 1
+        parts.append((c0, c1, path))
+    lst = os.path.join(cdir, "concat.txt")
+    with open(lst, "w", encoding="utf-8") as f:
+        for _, _, path in parts:
+            f.write(f"file '{path.replace(os.sep, '/')}'\n")
+    joined = os.path.join(cdir, "joined.mp4")
+    trim = []
+    if f0 != start or f1 != parts[-1][1]:
+        trim = ["-vf", f"trim=start_frame={f0 - start}:end_frame={f1 - start},setpts=PTS-STARTPTS",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(a.crf), "-pix_fmt", "yuv420p"]
+    else:
+        trim = ["-c", "copy"]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst] + trim + [joined], check=True)
+    out = a.out or os.path.join(d, "renders", f"render_f{f0}-f{f1}{'_preview' if a.preview else ''}.mp4")
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    va_video.mux(joined, p, f0, f1, out)
+    save(p, f"render f{f0}-f{f1} -> {out}")
+    print(f"Done: {out}  ({f1 - f0} frames, {(f1 - f0) / fps:.2f}s; {made} pieces rendered, {reused} reused)")
+    print(f"Check timing of the result: python va.py check \"{out}\"")
+
+
+def cmd_undo(a):
+    d = proj_dir(a)
+    hist = sorted(glob.glob(os.path.join(d, ".history", "*.json")))
+    if not hist:
+        sys.exit("Nothing to undo.")
+    last = hist[-1]
+    os.replace(last, os.path.join(d, PROJ))
+    with open(os.path.join(d, "edits.log"), "a", encoding="utf-8") as f:
+        f.write(f"{dt.datetime.now().isoformat(timespec='seconds')}  undo (restored {os.path.basename(last)})\n")
+    print("Undone. Project is back to the step before.")
+
+
+def cmd_status(a):
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    print(f"Project {d}")
+    print(f"  {p['size'][0]}x{p['size'][1]} {fps:g} fps, {va_video.total_frames(p)} frames")
+    if p.get("music"):
+        print(f"  music: {p['music']['path']} from {p['music'].get('start', 0)}s")
+    if p.get("base"):
+        print(f"  base video: {p['base']}")
+    print(f"  clips: {len(p.get('clips', []))}, effects: {len(p.get('effects', []))}")
+    log = os.path.join(d, "edits.log")
+    if os.path.exists(log):
+        with open(log, encoding="utf-8") as f:
+            lines = f.readlines()[-8:]
+        print("  last steps:")
+        for ln in lines:
+            print("   ", ln.rstrip()[:160])
+    notes = os.path.join(d, "NOTES.md")
+    if os.path.exists(notes):
+        print(f"  agent notes: {notes} (read it to pick up the plan)")
+
+
+def cmd_listen(a):
+    import va_gemini
+    d = proj_dir(a)
+    p = load(d)
+    center = parse_frame(p, a.at)
+    src, start = audio_src(p)
+    fps = p["fps"]
+    t0 = max(0.0, center / fps - a.span / 2)
+    print(va_gemini.ask_audio(src, start + t0, a.span, a.ask or
+                              "List every drum hit, drop and vocal accent in this clip with its time in seconds "
+                              "from the clip start, to 0.01 s. Say which ones are the strongest."))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="va", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--project", "-p", help="project folder (default: current folder or VA_PROJECT)")
+    sub = ap.add_subparsers(dest="cmd")
+
+    s = sub.add_parser("new", help="start a project")
+    s.add_argument("--music", help="song file (mp3/wav/m4a/mp4)")
+    s.add_argument("--music-start", type=float, default=0.0, help="second of the song where the edit starts")
+    s.add_argument("--music-dur", type=float, help="only analyse this many seconds of the song")
+    s.add_argument("--base", help="finished video to add effects to (its own sound is used if no --music)")
+    s.add_argument("--fps", type=float, default=30.0)
+    s.add_argument("--size", default="1080x1920", help="WxH of the result")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_new)
+
+    s = sub.add_parser("hits", help="list hits (kick, snare, accent, drop) with their frames")
+    s.add_argument("file", nargs="?", help="any audio/video file instead of the project's music")
+    s.add_argument("--fps", type=float)
+    s.add_argument("--start", type=float)
+    s.add_argument("--dur", type=float)
+    s.add_argument("--from", dest="frm", type=float)
+    s.add_argument("--to", type=float)
+    s.add_argument("--kinds", help="comma list: kick,snare,hat,onset,beat,accent,drop")
+    s.add_argument("--min", type=float, default=0.0, help="minimum strength 0..1")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_hits)
+
+    for name, fn in (("clip", cmd_clip), ("fx", cmd_fx)):
+        s = sub.add_parser(name, help="cut list" if name == "clip" else "effects")
+        acts = ["add", "list", "set", "rm"] + (["types"] if name == "fx" else [])
+        s.add_argument("action", choices=acts)
+        if name == "clip":
+            s.add_argument("src_or_id", nargs="?")
+            s.add_argument("--in", dest="inp", type=float, help="second in the source where the clip starts")
+            s.add_argument("--until", help="where the clip ends on the edit timeline: seconds, fN, or eN/cN")
+            s.add_argument("--speed", type=float, default=None)
+        else:
+            s.add_argument("type_or_id", nargs="?")
+            s.add_argument("--at", help="seconds, fN frame, or eN/cN")
+            s.add_argument("--len", type=int, help="length in frames")
+            s.add_argument("--s", type=float, default=None, help="strength 0..1.5")
+            s.add_argument("--mode", help="strobe: white|black|invert")
+        s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|none")
+        s.add_argument("--window", type=float, default=0.25, help="snap search window in seconds")
+        s.add_argument("--min", type=float, default=0.0, help="snap only to hits at least this strong")
+        s.add_argument("--shift", type=int, default=0, help="move by N frames after snapping (-1 = one frame earlier)")
+        s.add_argument("--note")
+        s.set_defaults(fn=fn)
+
+    s = sub.add_parser("look", help="frames around a moment + sound under each frame (PNG) + table")
+    s.add_argument("at", help="seconds, fN, or an item id (e3, c2)")
+    s.add_argument("--before", type=int, default=6)
+    s.add_argument("--after", type=int, default=9)
+    s.add_argument("--width", type=int, default=180, help="tile width in pixels")
+    s.set_defaults(fn=cmd_look)
+
+    s = sub.add_parser("check", help="how far cuts/effects are from the hits, in frames")
+    s.add_argument("video", nargs="?", help="a finished video to measure (else: the project plan)")
+    s.add_argument("--music", help="the song, if the video's own sound is not the music")
+    s.add_argument("--music-start", type=float)
+    s.add_argument("--fps", type=float)
+    s.add_argument("--kinds", help="which hits count (default kick,snare,accent,drop)")
+    s.add_argument("--min", type=float, default=0.0, help="only hits at least this strong")
+    s.add_argument("--own-sound", action="store_true", help="analyse the video's own sound even inside a project")
+    s.add_argument("--start-frame", type=int, help="edit frame where this video starts (read from render_fA-fB names)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_check)
+
+    s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
+    s.add_argument("--from", dest="frm")
+    s.add_argument("--to")
+    s.set_defaults(fn=cmd_overview)
+
+    s = sub.add_parser("render", help="render (resumes after a power cut; unchanged pieces are reused)")
+    s.add_argument("--from", dest="frm")
+    s.add_argument("--to")
+    s.add_argument("--out")
+    s.add_argument("--preview", type=int, help="long side in pixels for a quick low-res render, e.g. 480")
+    s.add_argument("--crf", type=int, default=18)
+    s.set_defaults(fn=cmd_render)
+
+    s = sub.add_parser("listen", help="optional: ask Gemini about the sound (needs GEMINI_API_KEY)")
+    s.add_argument("at")
+    s.add_argument("--span", type=float, default=4.0)
+    s.add_argument("--ask")
+    s.set_defaults(fn=cmd_listen)
+
+    sub.add_parser("undo", help="go back one step").set_defaults(fn=cmd_undo)
+    sub.add_parser("status", help="where the project stands").set_defaults(fn=cmd_status)
+    sub.add_parser("help").set_defaults(fn=lambda a: ap.print_help())
+
+    a = ap.parse_args()
+    if not getattr(a, "fn", None):
+        ap.print_help()
+        return
+    # map positional names
+    if a.cmd == "clip":
+        a.src = a.id = a.src_or_id
+        if a.action == "add" and (a.inp is None or a.until is None or not a.src):
+            sys.exit("clip add needs: SRC --in SECONDS --until (seconds|fN)")
+        if a.action == "add" and a.speed is None:
+            a.speed = 1.0
+    if a.cmd == "fx":
+        a.type = a.id = a.type_or_id
+        if a.action == "add":
+            if not a.type or a.at is None:
+                sys.exit("fx add needs: TYPE --at (seconds|fN)")
+            if a.s is None:
+                a.s = 1.0
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

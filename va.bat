@@ -1,0 +1,3 @@
+@echo off
+rem Run the tool from any folder: va.bat hits, va.bat look 3.74 ...
+python "%~dp0va.py" %*

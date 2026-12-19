@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+projects/
+cache/
+renders/
+looks/
+.history/
+*.part.mp4
+*.tmp
