@@ -1,0 +1,10 @@
+{
+  "name": "video-agent",
+  "displayName": "Video Agent (эдиты под музыку)",
+  "description": "Монтаж эдитов под музыку с точностью до кадра: Claude спрашивает тайминги, образец, песню и исходники, режет и ставит эффекты через va.py и проверяет каждую правку по кадрам и звуку.",
+  "author": { "name": "kiivo519-boop", "url": "https://github.com/kiivo519-boop" },
+  "homepage": "https://github.com/kiivo519-boop/video-agent",
+  "repository": "https://github.com/kiivo519-boop/video-agent",
+  "license": "MIT",
+  "keywords": ["video", "edit", "ffmpeg", "music", "beats", "capcut"]
+}

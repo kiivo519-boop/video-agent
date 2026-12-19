@@ -1,0 +1,12 @@
+{
+  "name": "video-agent-tools",
+  "description": "Плагин video-agent: монтаж эдитов под музыку с проверкой каждой правки",
+  "owner": { "name": "kiivo519-boop" },
+  "plugins": [
+    {
+      "name": "video-agent",
+      "source": "./",
+      "description": "Эдит под музыку: тайминги, образец, исходники, огонь и обводка, проверка по кадрам"
+    }
+  ]
+}

@@ -27,8 +27,18 @@ except Exception:
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import va_audio  # noqa: E402
-import va_video  # noqa: E402
+if len(sys.argv) > 1 and sys.argv[1] == "doctor":   # runs with nothing installed yet
+    import va_doctor
+    sys.exit(va_doctor.main(sys.argv[2:]))
+
+import va_env  # noqa: E402
+
+va_env.setup()       # finds ffmpeg in the usual install folders even when PATH is stale
+try:
+    import va_audio  # noqa: E402
+    import va_video  # noqa: E402
+except ImportError as _e:
+    sys.exit(f"Missing library: {_e}. Run: python \"{os.path.join(HERE, 'va.py')}\" doctor --install")
 
 PROJ = "project.json"
 
@@ -149,21 +159,48 @@ def audio_src(p):
 
 # ----------------------------------------------------------------------------- time parsing + snapping
 
+def timecode(s, fps, tc_fps=None):
+    """Frame of a timecode. 'm:ss' or 'm:ss.xx' = minutes and seconds; CapCut style with frames:
+    'mm:ss:ff' and 'hh:mm:ss:ff' (ff = frame inside the second, counted at tc_fps, default fps).
+    Plain '3.9' or '3.9s' = seconds, '3,9' too. Raises ValueError on anything else."""
+    s = s.strip().replace(",", ".")
+    tc_fps = tc_fps or fps
+    parts = s.split(":")
+    if len(parts) == 1:
+        return int(round(float(s.rstrip("s")) * fps))
+    if len(parts) == 2:
+        return int(round((int(parts[0]) * 60 + float(parts[1])) * fps))
+    if len(parts) in (3, 4):
+        nums = [int(x) for x in parts]
+        h, m, sec, ff = ([0] + nums) if len(nums) == 3 else nums
+        if ff >= tc_fps or sec >= 60 or m >= 60:
+            raise ValueError(f"{s}: frames must be below {tc_fps:g} and seconds below 60 "
+                             f"(CapCut style is mm:ss:ff or hh:mm:ss:ff)")
+        return int(round((h * 3600 + m * 60 + sec) * fps + ff * fps / tc_fps))
+    raise ValueError(s)
+
+
 def parse_frame(p, s):
-    """'3.9' seconds, 'f117' frame, '3.9s' seconds, 'e4' = frame of effect e4, 'c2' = cut into clip c2."""
+    """'3.9' seconds, 'f117' frame, '0:12' m:ss, '00:03:12' CapCut mm:ss:ff, 'e4' = frame of effect e4,
+    'c2' = cut into clip c2, 'm5' = the user's timing mark 5."""
     s = str(s).strip()
     fps = p["fps"]
     if s.startswith("f") and s[1:].lstrip("-").isdigit():
         return int(s[1:])
-    if ":" in s:
-        mm, ss = s.split(":", 1)
-        return int(round((int(mm) * 60 + float(ss)) * fps))
     if s[:1] in ("e", "c") and s[1:].isdigit():
         for e in p.get("effects", []) + p.get("clips", []):
             if e["id"] == s:
                 return e.get("frame", e.get("start"))
         sys.exit(f"No item {s}")
-    return int(round(float(s.rstrip("s")) * fps))
+    if s[:1] == "m" and s[1:].isdigit():
+        for m in p.get("marks", []):
+            if m["id"] == s:
+                return m["frame"]
+        sys.exit(f"No mark {s} (see: python va.py marks list)")
+    try:
+        return timecode(s, fps, p.get("tc_fps"))
+    except ValueError as e:
+        sys.exit(f"Can't read the time '{s}': {e}")
 
 
 SNAP_KINDS = {
@@ -176,6 +213,15 @@ SNAP_KINDS = {
 def snap(p, frame, kind, window, min_s=0.0):
     if not kind or kind == "none":
         return frame, None
+    if kind == "mark":                     # the user's own timings
+        ms = p.get("marks", [])
+        if not ms:
+            sys.exit("No timing marks yet: python va.py marks import TIMINGS.txt")
+        m = min(ms, key=lambda m: abs(m["frame"] - frame))
+        if abs(m["frame"] - frame) / p["fps"] > window:
+            sys.exit(f"No mark within {window}s of f{frame}; nearest {m['id']} at f{m['frame']}. Use --at {m['id']}.")
+        return m["frame"], {"t": m["frame"] / p["fps"], "frame": m["frame"], "kind": "mark", "s": 1.0, "sub": 0.0,
+                            "label": m.get("label", "")}
     ev = hits(p)["events"]
     t = frame / p["fps"]
     e = va_audio.nearest(ev, t, SNAP_KINDS.get(kind, [kind]), min_s)
@@ -183,6 +229,163 @@ def snap(p, frame, kind, window, min_s=0.0):
         near = f"nearest {kind}: {e['t']:.3f}s (f{e['frame']})" if e else f"no {kind} found"
         sys.exit(f"Nothing to snap to within {window}s of {t:.3f}s; {near}. Use a bigger --window or another --snap.")
     return e["frame"], e
+
+# ----------------------------------------------------------------------------- the user's timing marks
+
+_TC = r"(?:f\d+|\d{1,2}(?::\d{1,2}){1,3}(?:[.,]\d+)?|\d+(?:[.,]\d+)?s?)"
+
+
+def parse_timing_line(line):
+    """'00:03:12 звук фотоаппарата', '1) 0:03:12-0:05:00 замедление', '3.4 — вспышка'
+    -> (start_token, end_token or None, label) or None for a line with no time."""
+    import re
+    ln = line.strip().lstrip("\ufeff")
+    if not ln or ln.startswith("#"):
+        return None
+    ln = re.sub(r"^(?:\d{1,3}[).]\s+|[-*\u2022]\s+)", "", ln)        # list numbers and bullets
+    m = re.match(rf"\s*({_TC})(?:\s*(?:-|\u2013|\u2014|до|to)\s*({_TC})(?![\w:]))?", ln)
+    if not m:
+        return None
+    label = ln[m.end():].strip(" \t-\u2013\u2014:;,.|")
+    return m.group(1), m.group(2), label
+
+
+def _mark_frame(p, tok, tc_fps, offset):
+    if tok.startswith("f"):
+        f = int(tok[1:])
+    else:
+        f = timecode(tok, p["fps"], tc_fps)
+    return f - int(round(offset * p["fps"]))
+
+
+def _tc(f, fps):
+    s, ff = divmod(int(f), int(round(fps)))
+    return f"{s // 60:02d}:{s % 60:02d}:{ff:02d}"
+
+
+def cmd_marks(a):
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    tc_fps = a.tc_fps or p.get("tc_fps") or fps
+    marks = p.setdefault("marks", [])
+    if a.action == "import":
+        if not a.arg:
+            sys.exit("marks import TIMINGS.txt")
+        with open(a.arg, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+        new, skipped, order_ok, last = [], [], True, -1
+        for i, line in enumerate(lines, 1):
+            r = parse_timing_line(line)
+            if r is None:
+                if line.strip() and not line.strip().startswith("#"):
+                    skipped.append((i, line.strip()))
+                continue
+            t0, t1, label = r
+            try:
+                f0 = _mark_frame(p, t0, tc_fps, a.offset)
+                f1 = _mark_frame(p, t1, tc_fps, a.offset) if t1 else None
+            except ValueError as e:
+                sys.exit(f"Line {i}: {e}")
+            if f0 < last:
+                order_ok = False
+            last = f0
+            m = {"frame": f0, "label": label, "src": t0 + (f"-{t1}" if t1 else ""), "line": i}
+            if f1 is not None:
+                m["to"] = f1
+            new.append(m)
+        if not new:
+            sys.exit("No times found in the file. Write one mark per line: 00:03:12 what happens there")
+        if a.replace:
+            marks.clear()
+        marks.extend(new)
+        marks.sort(key=lambda m: m["frame"])
+        for i, m in enumerate(marks, 1):
+            m["id"] = f"m{i}"
+        if a.tc_fps:
+            p["tc_fps"] = a.tc_fps
+        save(p, f"marks import {a.arg} ({len(new)} marks)")
+        print(f"Read {len(new)} marks from {a.arg}" + (f" (timecode frames at {tc_fps:g} fps)" if tc_fps != fps else ""))
+        if not order_ok:
+            print("NOTE: the times in the file are not in order. Sorted by time; check the labels still match.")
+        for i, line in skipped:
+            print(f"  skipped line {i} (no time): {line[:70]}")
+        a.action = "list"
+    elif a.action == "add":
+        if not a.arg:
+            sys.exit("marks add TIME --label '...' [--to TIME]")
+        m = {"frame": parse_frame(p, a.arg), "label": a.label or "", "src": a.arg}
+        if a.to:
+            m["to"] = parse_frame(p, a.to)
+        marks.append(m)
+        marks.sort(key=lambda m: m["frame"])
+        for i, x in enumerate(marks, 1):
+            x["id"] = f"m{i}"
+        save(p, f"marks add {a.arg} {a.label or ''}")
+        a.action = "list"
+    elif a.action == "rm":
+        ids = set((a.arg or "").split(","))
+        left = [m for m in marks if m["id"] not in ids]
+        if len(left) == len(marks):
+            sys.exit(f"No mark {a.arg}")
+        marks[:] = left
+        for i, x in enumerate(marks, 1):
+            x["id"] = f"m{i}"
+        save(p, f"marks rm {a.arg}")
+        a.action = "list"
+    elif a.action == "clear":
+        marks.clear()
+        save(p, "marks clear")
+        print("All marks removed.")
+        return
+    # list: each mark, the sound under it, and what looks off
+    if not marks:
+        print("No marks. Put the user's timings in a text file, one per line (00:03:12 what happens), then:\n"
+              "  python va.py marks import timings.txt")
+        return
+    res = hits(p)
+    ev = res["events"]
+    total = int(round(res["duration"] * fps))
+    win = max(1, int(round(a.window * fps)))
+    print(f"{len(marks)} marks (project {fps:g} fps). 'sound' = the nearest hit within {win} frames.")
+    print("id    timecode     frame   sec      sound here            label")
+    from collections import defaultdict
+    by_label = defaultdict(list)
+    warn = []
+    prev = None
+    for m in marks:
+        near = [e for e in ev if abs(e["frame"] - m["frame"]) <= win and e["kind"] in ("drop", "accent", "kick", "snare", "onset")]
+        rank = {"drop": 0, "accent": 1, "kick": 2, "snare": 3, "onset": 4}
+        near.sort(key=lambda e: (rank[e["kind"]], abs(e["frame"] - m["frame"])))
+        if near:
+            e = near[0]
+            dfr = e["frame"] - m["frame"]
+            snd = f"{e['kind']} {e['s']:.2f}" + (f" {dfr:+d}fr" if dfr else " on")
+        else:
+            snd = "-"
+        span = f"-f{m['to']}" if m.get("to") is not None else ""
+        print(f"{m['id']:<5} {_tc(m['frame'], fps):<12} f{m['frame']:<5}{span:<7} {m['frame'] / fps:6.2f}   {snd:<20}  {m.get('label', '')}")
+        if m.get("label"):
+            by_label[m["label"].lower()].append(m["id"])
+        if m["frame"] >= total:
+            warn.append(f"{m['id']} is after the end of the sound ({total / fps:.2f}s)")
+        if prev is not None and m["frame"] - prev["frame"] <= 1:
+            warn.append(f"{prev['id']} and {m['id']} are {m['frame'] - prev['frame']} frame apart (typo?)")
+        prev = m
+    rep = {k: v for k, v in by_label.items() if len(v) > 1}
+    if rep:
+        print("\nSame label on several marks (check each one sits on its own sound):")
+        for k, v in rep.items():
+            print(f"  '{k}' x{len(v)}: {' '.join(v)}")
+    big = [e for e in ev if e["kind"] in ("drop", "accent") and e["s"] >= a.min
+           and not any(abs(e["frame"] - m["frame"]) <= win for m in marks)]
+    if big:
+        print(f"\nBig moments with no mark near them ({len(big)}): "
+              + ", ".join(f"{e['kind']} f{e['frame']} ({_tc(e['frame'], fps)})" for e in big[:12])
+              + (" ..." if len(big) > 12 else ""))
+    for w in warn:
+        print("WARNING:", w)
+    print("\nUse a mark anywhere a time goes: clip add SRC --in 4 --until m3 ; fx add accent --at m5 ; look m5")
 
 
 # ----------------------------------------------------------------------------- commands
@@ -551,6 +754,8 @@ def cmd_look(a):
     stem = os.path.join(d, "looks", f"look_f{center:05d}")
     rows = va_look.strip(p, ev, center, a.before, a.after, a.width, stem + ".png", stem + ".wav", ctx=make_ctx(p))
     fps = p["fps"]
+    if not rows:
+        sys.exit(f"No picture at f{center} yet: add a clip that covers it (clip add) or start from a base video.")
     print(f"Picture: {stem}.png   Sound of this span: {stem}.wav")
     print(f"Frames f{rows[0]['frame']}..f{rows[-1]['frame']} around f{center} ({center / fps:.3f}s), red box = f{center}")
     print("frame  time    luma  change  hits                 effects   cut")
@@ -569,6 +774,13 @@ def cmd_look(a):
             v = "ON the hit" if dfr == 0 else f"{abs(dfr)} frame(s) {'late' if dfr > 0 else 'early'}"
             print(f"\nBiggest picture change: f{vis['frame']} (change {vis['change']}). "
                   f"Nearest strong hit: f{near['frame']} {', '.join(near['hits'])}. Picture is {v}.")
+        fr = {r["frame"] for r in rows}
+        for m in p.get("marks", []):
+            if m["frame"] in fr:
+                dfr = vis["frame"] - m["frame"]
+                v = "ON the mark" if dfr == 0 else f"{abs(dfr)} frame(s) {'late' if dfr > 0 else 'early'}"
+                print(f"User mark {m['id']} '{m.get('label', '')}' at f{m['frame']}: picture change is {v}. "
+                      f"The user's mark wins over the hit.")
     print("Open the picture to see it. In the lane under each frame: red=kick yellow=snare blue=hats; "
           "a vertical line marks where inside the frame a hit falls.")
 
@@ -983,6 +1195,21 @@ def cmd_cutplan(a):
     import va_style
     d = proj_dir(a)
     p = load(d)
+    if getattr(a, "marks", False):
+        ms = [m for m in p.get("marks", []) if m["frame"] > 0]
+        if not ms:
+            sys.exit("No timing marks: python va.py marks import timings.txt")
+        fps = p["fps"]
+        total = int(round(hits(p)["duration"] * fps))
+        print(f"Cut plan on the user's marks ({len(ms)}). Not every mark has to be a cut: a mark can be an effect "
+              f"inside a shot (read its label). Fill each shot with a clip:")
+        prev = 0
+        for i, m in enumerate(ms, 1):
+            print(f"  shot {i}: f{prev}-f{m['frame']} ({(m['frame'] - prev) / fps:.2f}s)  ends at {m['id']} "
+                  f"'{m.get('label', '')}'   -> python va.py clip add SRC --in X --until {m['id']}")
+            prev = m["frame"]
+        print(f"  last: f{prev}-f{total}")
+        return
     if not p.get("sections"):
         sys.exit("First: python va.py sections detect")
     prof = va_style.load_profile(STYLES, a.style)
@@ -1103,7 +1330,8 @@ def cmd_status(a):
         print(f"  music: {p['music']['path']} from {p['music'].get('start', 0)}s")
     if p.get("base"):
         print(f"  base video: {p['base']}")
-    print(f"  clips: {len(p.get('clips', []))}, effects: {len(p.get('effects', []))}")
+    print(f"  clips: {len(p.get('clips', []))}, effects: {len(p.get('effects', []))}, "
+          f"timing marks: {len(p.get('marks', []))}")
     log = os.path.join(d, "edits.log")
     if os.path.exists(log):
         with open(log, encoding="utf-8") as f:
@@ -1181,7 +1409,7 @@ def main():
             s.add_argument("--color", help="rim: R,G,B")
             s.add_argument("--curve", help="velocity: outin (fast-slow-fast) | inout | in | out | linear")
             s.add_argument("--ease", help="hits: punch | smooth | bounce ; push/riser: in | out | inout")
-        s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|none")
+        s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|mark|none")
         s.add_argument("--window", type=float, default=0.25, help="snap search window in seconds")
         s.add_argument("--min", type=float, default=0.0, help="snap only to hits at least this strong")
         s.add_argument("--shift", type=int, default=0, help="move by N frames after snapping (-1 = one frame earlier)")
@@ -1247,8 +1475,9 @@ def main():
     s.add_argument("-n", type=int, default=3, help="ideas per part")
     s.set_defaults(fn=cmd_ideas)
 
-    s = sub.add_parser("cutplan", help="where to cut, following a learned style (cut rate, hits, shot length)")
-    s.add_argument("--style", required=True)
+    s = sub.add_parser("cutplan", help="where to cut: following a learned style, or on the user's timing marks")
+    s.add_argument("--style", default="killer")
+    s.add_argument("--marks", action="store_true", help="cut on the user's timing marks instead of a style")
     s.set_defaults(fn=cmd_cutplan)
 
     s = sub.add_parser("at", help="everything at one moment (for notes like 'at 0:12 ...'): hits, cuts, effects, picture")
@@ -1267,6 +1496,19 @@ def main():
     s.add_argument("--fps", type=float)
     s.add_argument("--thresh", type=float, default=0.5, help="percent of pixels that must change clearly")
     s.set_defaults(fn=cmd_diff)
+
+    s = sub.add_parser("marks", help="the user's own timings (CapCut 00:03:12 style): import, list, add, rm")
+    s.add_argument("action", nargs="?", default="list", choices=["import", "list", "add", "rm", "clear"])
+    s.add_argument("arg", nargs="?", help="file for import, time for add, id(s) for rm")
+    s.add_argument("--label", help="what happens at the mark (for add)")
+    s.add_argument("--to", help="end of a span mark (for add)")
+    s.add_argument("--tc-fps", type=float, help="fps of the frame field in the timecodes (default: project fps)")
+    s.add_argument("--offset", type=float, default=0.0,
+                   help="seconds to subtract, when the times count from the song start but the edit starts later")
+    s.add_argument("--replace", action="store_true", help="drop the old marks first")
+    s.add_argument("--window", type=float, default=0.1, help="how near (s) a hit must be to count as under the mark")
+    s.add_argument("--min", type=float, default=0.3, help="strength for 'big moments with no mark'")
+    s.set_defaults(fn=cmd_marks)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--render", help="also draw how strongly effects change each frame in this render")

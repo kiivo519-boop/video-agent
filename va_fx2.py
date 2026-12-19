@@ -15,7 +15,27 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/image_segmenter/"
              "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite")
-MODEL = os.path.join(HERE, "models", "selfie_multiclass_256x256.tflite")
+MODEL_NAME = "selfie_multiclass_256x256.tflite"
+MODEL_DIRS = [d for d in (os.environ.get("VA_MODELS"), os.path.join(HERE, "models"),
+                          os.path.join(os.path.expanduser("~"), ".video-agent", "models")) if d]
+
+
+def _model_path():
+    """The model file, downloaded once into the first folder we can write to."""
+    for d in MODEL_DIRS:
+        if os.path.exists(os.path.join(d, MODEL_NAME)):
+            return os.path.join(d, MODEL_NAME)
+    for d in MODEL_DIRS:
+        path = os.path.join(d, MODEL_NAME)
+        try:
+            os.makedirs(d, exist_ok=True)
+            print("Downloading the person cutout model (16 MB, once)...", flush=True)
+            urllib.request.urlretrieve(MODEL_URL, path + ".part")
+            os.replace(path + ".part", path)
+            return path
+        except OSError:
+            continue
+    raise RuntimeError("Could not save the person cutout model; set VA_MODELS to a folder you can write to")
 MASK_RES = 256
 
 HEAVY = {
@@ -35,12 +55,7 @@ def _segmenter():
         import mediapipe as mp  # noqa: F401
         from mediapipe.tasks import python as mpt
         from mediapipe.tasks.python import vision
-        if not os.path.exists(MODEL):
-            os.makedirs(os.path.dirname(MODEL), exist_ok=True)
-            print("Downloading the person cutout model (16 MB, once)...", flush=True)
-            urllib.request.urlretrieve(MODEL_URL, MODEL + ".part")
-            os.replace(MODEL + ".part", MODEL)
-        opts = vision.ImageSegmenterOptions(base_options=mpt.BaseOptions(model_asset_path=MODEL),
+        opts = vision.ImageSegmenterOptions(base_options=mpt.BaseOptions(model_asset_path=_model_path()),
                                             output_confidence_masks=True,
                                             running_mode=vision.RunningMode.IMAGE)
         _seg = vision.ImageSegmenter.create_from_options(opts)
