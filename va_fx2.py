@@ -12,6 +12,8 @@ import urllib.request
 
 import numpy as np
 
+os.environ.setdefault("GLOG_minloglevel", "2")      # quiet MediaPipe start-up logs
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/image_segmenter/"
              "selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite")

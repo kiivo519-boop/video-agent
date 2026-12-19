@@ -586,6 +586,11 @@ def cmd_fx(a):
                 x["group"] = a.type
             fx.append(x)
             ids.append(x["id"])
+        if a.type == "snapshot" and not a.len and not a.to:      # freeze lasts as long as the photo card
+            ph = next(x for x in fx if x["id"] in ids and x["type"] == "photo")
+            for x in fx:
+                if x["id"] in ids and x["type"] == "freeze":
+                    x["len"] = ph["len"]
         save(p, f"fx add {a.type} at f{f} -> {ids}")
         print(f"{', '.join(ids)}: {a.type} at f{f} = {f / p['fps']:.3f}s"
               + (f" (on {e['kind']} at {e['t']:.3f}s, sound lands {e['sub']:+.2f} of a frame from frame start)" if e else ""))
@@ -1106,15 +1111,16 @@ STYLES = os.path.join(HERE, "styles")
 
 def cmd_style(a):
     import va_style
-    os.makedirs(STYLES, exist_ok=True)
+    lib = va_style.style_dirs(STYLES)[0]
     if a.action == "learn":
         if not a.videos:
             sys.exit("style learn EDIT.mp4 [EDIT2.mp4 ...] --name NAME")
+        os.makedirs(lib, exist_ok=True)
         an = []
         for v in a.videos:
             print(f"Reading {os.path.basename(v)} ...", flush=True)
             an.append(va_style.analyze_edit(v))
-        path = os.path.join(STYLES, f"{a.name}.json")
+        path = os.path.join(lib, f"{a.name}.json")
         old = []
         if os.path.exists(path) and a.add:
             with open(path, encoding="utf-8") as f:
@@ -1124,15 +1130,21 @@ def cmd_style(a):
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(prof, f, ensure_ascii=False, indent=1)
         os.replace(path + ".tmp", path)
-        print(f"Style '{a.name}' saved: {path} ({len(prof['edits'])} edits, {prof['seconds']} s)")
+        print(f"Style '{a.name}' saved in the sample library: {path} ({len(prof['edits'])} edits, {prof['seconds']} s)")
         print("\n".join("  " + x for x in prof["summary"]))
         return
     if a.action == "list":
-        for p_ in sorted(glob.glob(os.path.join(STYLES, "*.json"))):
-            print(" ", os.path.splitext(os.path.basename(p_))[0])
+        profs = va_style.list_profiles(STYLES)
+        if not profs:
+            print("The library is empty. Learn from a sample: python va.py style learn SAMPLE.mp4 --name NAME")
+        for name, path in profs:
+            print(f"  {name}   ({path})")
+        print(f"Library folder: {lib}. Use --style all to take ideas from every sample.")
         return
     prof = va_style.load_profile(STYLES, a.name)
-    print(f"Style '{a.name}' from {', '.join(prof['edits'])} ({prof['seconds']} s):")
+    if prof is None:
+        sys.exit("The library is empty. Learn from a sample: python va.py style learn SAMPLE.mp4 --name NAME")
+    print(f"Style '{a.name}' from {', '.join(prof['edits'][:8])} ({prof['seconds']} s):")
     print("\n".join("  " + x for x in prof["summary"]))
 
 
@@ -1173,7 +1185,9 @@ def cmd_ideas(a):
     p = load(d)
     if not p.get("sections"):
         sys.exit("First: python va.py sections detect")
-    prof = va_style.load_profile(STYLES, a.style) if a.style else None
+    prof = va_style.load_profile(STYLES, a.style or "all")
+    if prof and not a.style:
+        print(f"No --style given: ideas use the whole sample library ({len(prof['edits'])} edits).")
     content = _content(p)
     ids = va_style.ideas(p["sections"], hits(p)["events"], content, prof, a.n)
     print("Ideas per part (pick, then look at each one; [новое] = the editor rarely does this):")
@@ -1312,12 +1326,22 @@ def _index_dir(d):
     return os.path.join(d, "cache", "index")
 
 
+def asset_dirs(d):
+    """The project's assets/ (stills, downloaded pictures, things the person put there) and the
+    person's shared folder for all edits (VA_ASSETS, or video-agent-assets in their home folder)."""
+    shared = os.environ.get("VA_ASSETS") or os.path.join(os.path.expanduser("~"), "video-agent-assets")
+    return [x for x in (os.path.join(d, "assets"), shared) if os.path.isdir(x)]
+
+
 def cmd_index(a):
     import va_find
     d = proj_dir(a)
-    files = va_find.list_videos(a.paths)
+    paths = list(a.paths or [])
+    if not a.no_assets:
+        paths += [x for x in asset_dirs(d) if x not in paths]
+    files = va_find.list_videos(paths)
     if not files:
-        sys.exit("No videos found in: " + ", ".join(a.paths))
+        sys.exit("No videos or pictures found in: " + ", ".join(paths or ["(nothing given)"]))
     use_clip = not a.no_clip
     clip = None
     if use_clip:
@@ -1339,7 +1363,7 @@ def cmd_index(a):
     idx = va_find.all_indexes(_index_dir(d))
     n = sum(len(m["rows"]) for m in idx)
     shots = sum(len(m["shots"]) for m in idx)
-    print(f"Indexed {len(idx)} videos: {shots} shots, {n} frames looked at, in {time.time() - t0:.0f}s."
+    print(f"Indexed {len(idx)} files: {shots} shots, {n} frames looked at, in {time.time() - t0:.0f}s."
           + (" Search by description: on." if any(m["clip"] is not None for m in idx) else ""))
     print('Next: python va.py find "what you need, in English"  (or find --person close --motion high)')
 
@@ -1350,6 +1374,11 @@ def cmd_find(a):
     idx = va_find.all_indexes(_index_dir(d))
     if a.inside:
         idx = [m for m in idx if a.inside.lower() in m["src"].lower()]
+    if a.assets:
+        roots = [os.path.abspath(x).lower() for x in asset_dirs(d)]
+        idx = [m for m in idx if any(m["src"].lower().startswith(r) for r in roots)]
+        if not idx:
+            sys.exit("No indexed assets. Put pictures in assets/ (or the shared folder) and run index.")
     if not idx:
         sys.exit("Nothing indexed yet: python va.py index FOOTAGE_FOLDER")
     filters = {k: getattr(a, k) for k in ("person", "motion", "bright", "color") if getattr(a, k)}
@@ -1402,11 +1431,147 @@ def cmd_find(a):
     for k, (m, i, r, score) in enumerate(res, 1):
         s0, s1 = m["shots"][r["shot"]]
         sc = f"{score:.2f}  " if score is not None else ""
+        if m.get("image"):
+            print(f"  #{k:<2} {sc}{os.path.basename(m['src'])}  picture {m['size'][0]}x{m['size'][1]}  "
+                  f"{va_find.describe(r)}")
+            print(f"       clip add \"{m['src']}\" --in 0 --until ...   (as a card: fx add photo --at ...)")
+            continue
         print(f"  #{k:<2} {sc}{os.path.basename(m['src'])}  at {r['t']:.1f}s  (shot {s0:.2f}-{s1:.2f}s, {s1 - s0:.1f}s)  "
               f"{va_find.describe(r)}")
-        print(f"       clip add \"{m['src']}\" --in {max(s0, r['t'] - 0.3):.2f} --until ...")
+        print(f"       clip add \"{m['src']}\" --in {max(s0, r['t'] - 0.3):.2f} --until ...   "
+              f"(still: python va.py still \"{m['src']}\" --at {r['t']:.1f})")
     print("Open the sheet and check the picture really is what you need before using it. "
           "Nothing fits? Say plainly what is missing and ask the person for a file.")
+
+
+def cmd_still(a):
+    """A frame of the person's own footage saved as a picture in assets/stills (for photo cards,
+    collages, covers). Own footage: no licence question."""
+    import va_assets
+    d = proj_dir(a)
+    sd = os.path.join(d, "assets", "stills")
+    os.makedirs(sd, exist_ok=True)
+    base = a.name or f"{os.path.splitext(os.path.basename(a.src))[0]}_{a.at:.2f}s"
+    import re
+    base = re.sub(r"[^\w\-.]+", "_", base, flags=re.UNICODE)
+    out = os.path.join(sd, base + ".png")
+    tmp = os.path.join(sd, "_still_tmp.png")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{a.at:.3f}", "-i", a.src, "-frames:v", "1", tmp], check=True)
+    os.replace(tmp, out)
+    va_assets.record(os.path.join(d, "assets"), out, {"title": f"still of {os.path.basename(a.src)} at {a.at:.2f}s",
+                                                      "source": a.src, "license": "own footage",
+                                                      "author": "the person's footage"})
+    print(f"Saved {out}")
+    print(f"Use it: python va.py clip add \"{out}\" --in 0 --until mN   then e.g. fx add photo --at ... --mode left")
+
+
+BACKGROUND_FX = {"velocity", "push", "riser", "bw", "hush", "bgdark"}
+FILL_MOVES = [("zoom", 5, 0.6, None), ("shake", 6, 0.6, "bounce"), ("rgb", 4, 0.7, None),
+              ("flash", 3, 0.45, None), ("zoom", 5, 0.8, "bounce"), ("blackflash", 3, 0.5, None),
+              ("blur", 4, 0.6, None)]
+
+
+def cmd_density(a):
+    """Every beat needs a visual move, not only a cut. Lists the beats with nothing (or only a cut)."""
+    import va_style
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    ev = hits(p)["events"]
+    total = va_video.total_frames(p)
+    if not total:
+        sys.exit("No picture yet: add clips first.")
+    secs = p.get("sections") or [{"name": "all", "kind": "drop", "f0": 0, "f1": total}]
+    want_parts = set(a.parts.split(","))
+    beats = []
+    for e in sorted(ev, key=lambda e: e["frame"]):
+        if not ((e["kind"] in ("kick", "snare") and e["s"] >= a.min) or e["kind"] in ("accent", "drop")):
+            continue
+        if e["frame"] >= total:
+            continue
+        if beats and e["frame"] - beats[-1]["frame"] <= 2:
+            if e["kind"] in ("drop", "accent"):
+                beats[-1] = e
+            continue
+        beats.append(e)
+    cuts = set(p.get("_base_cuts", ())) | {c["start"] for c in p.get("clips", [])[1:]}
+    fx = p.get("effects", [])
+    prof = None
+    try:
+        prof = va_style.load_profile(STYLES, a.style or "all")
+    except SystemExit:
+        prof = None
+    lib_d = (prof or {}).get("density")
+    target = a.target if a.target is not None else max(0.6, lib_d or 0.0)
+
+    def status(e):
+        f = e["frame"]
+        for x in fx:
+            if x["type"] in BACKGROUND_FX:
+                continue
+            if abs(x["frame"] - f) <= 1:
+                return "move", x["type"]
+            pl = x.get("pulse")
+            if pl and x["frame"] <= f < x["frame"] + x["len"]:
+                hit = {"kick": ("kick",), "accent": ("accent", "drop"), "strong": ("accent", "drop"),
+                       "snare": ("snare",)}.get(pl, ())
+                if e["kind"] in hit:
+                    return "pulse", f"{x['type']} pulse"
+        if any(abs(c - f) <= 1 for c in cuts):
+            return "cut", "cut"
+        return "none", ""
+
+    def part_of(f):
+        for s in secs:
+            if s["f0"] <= f < s["f1"]:
+                return s
+        return secs[-1]
+
+    rows = [(e, part_of(e["frame"]), *status(e)) for e in beats]
+    print(f"Visual moves on beats (kick/snare >= {a.min}, accents, drops). Target in {a.parts}: "
+          f"{int(target * 100)}% of beats with a move besides a cut"
+          + (f" (your sample library: {int(lib_d * 100)}%)" if lib_d else "") + ".")
+    gaps = []
+    for s in secs:
+        rs = [r for r in rows if r[1] is s]
+        if not rs:
+            continue
+        mv = sum(1 for r in rs if r[2] in ("move", "pulse"))
+        co = sum(1 for r in rs if r[2] == "cut")
+        no = sum(1 for r in rs if r[2] == "none")
+        need = s["kind"] in want_parts
+        share = mv / len(rs)
+        flag = "" if not need else ("  OK" if share >= target else "  NEEDS MORE")
+        print(f"  {s.get('name', s['kind']):<10} {s['kind']:<6} {len(rs):3d} beats: move {mv}, only a cut {co}, nothing {no} "
+              f"({int(share * 100)}%){flag}")
+        if need:
+            gaps += [r for r in rs if r[2] in ("cut", "none")]
+    if not gaps:
+        print("Every beat in those parts has a move. Check they are not all the same move in a row (look, overview).")
+        return
+    print(f"\n{len(gaps)} beats with only a cut or nothing. Close them with your own ideas (ideas, the sample library);"
+          f" suggestions rotate so the same move does not repeat:")
+    added = []
+    for k, (e, s, st, what) in enumerate(gaps):
+        t, L, sv, ease = FILL_MOVES[k % len(FILL_MOVES)]
+        if e["kind"] in ("accent", "drop"):
+            t, L, sv, ease = ("flash", 4, 0.8, None) if k % 2 else ("zoom", 6, 1.0, "punch")
+        cmd = f"fx add {t} --at f{e['frame']} --len {L} --s {sv}" + (f" --ease {ease}" if ease else "")
+        if k < a.show:
+            print(f"  f{e['frame']:<5} {e['frame'] / fps:6.2f}s {e['kind']:<6} [{s['kind']}] {st:<4} -> {cmd}")
+        if a.fill:
+            x = {"id": next_id(p, "e", "effects"), "type": t, "frame": e["frame"], "len": L, "s": sv,
+                 "note": "density fill"}
+            if ease:
+                x["ease"] = ease
+            fx.append(x)
+            added.append(x["id"])
+    if len(gaps) > a.show:
+        print(f"  ... and {len(gaps) - a.show} more (--show N)")
+    if a.fill:
+        save(p, f"density --fill: {len(added)} moves")
+        print(f"Added {len(added)} light moves ({added[0]}..{added[-1]}). Look at a few and swap the dull ones for "
+              f"real ideas: photo cards, freeze, grid, viewfinder, neon, fire.")
 
 
 def cmd_commons(a):
@@ -1567,7 +1732,7 @@ def main():
             s.add_argument("--at", help="seconds, fN frame, or eN/cN")
             s.add_argument("--len", type=int, help="length in frames")
             s.add_argument("--s", type=float, default=None, help="strength 0..1.5")
-            s.add_argument("--mode", help="strobe: white|black|invert")
+            s.add_argument("--mode", help="strobe: white|black|invert; photo: left|right|straight; grid: 2|3")
             s.add_argument("--to", help="end of a long effect (seconds or fN), instead of --len")
             s.add_argument("--pulse", help="throb on hits: kick|accent|snare|strong (heavy effects)")
             s.add_argument("--height", type=float, help="fire: how high flames climb (1 = default)")
@@ -1676,8 +1841,10 @@ def main():
     s.add_argument("--min", type=float, default=0.3, help="strength for 'big moments with no mark'")
     s.set_defaults(fn=cmd_marks)
 
-    s = sub.add_parser("index", help="look through footage once so find can search it (folder or files)")
-    s.add_argument("paths", nargs="+")
+    s = sub.add_parser("index", help="look through footage once so find can search it (folder or files); "
+                                     "assets/ and the shared asset folder are always included")
+    s.add_argument("paths", nargs="*")
+    s.add_argument("--no-assets", action="store_true", help="skip assets/ and the shared asset folder")
     s.add_argument("--fps", type=float, default=2.0, help="frames a second to look at (default 2)")
     s.add_argument("--no-clip", action="store_true", help="skip search by description (faster)")
     s.add_argument("--no-person", action="store_true", help="skip the person cutout (faster)")
@@ -1692,8 +1859,24 @@ def main():
     s.add_argument("--color", choices=["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink", "neutral"])
     s.add_argument("--min-len", type=float, default=0.0, help="shot at least this many seconds long")
     s.add_argument("--in", dest="inside", help="only files whose path contains this")
+    s.add_argument("--assets", action="store_true", help="only the asset folders (look there first)")
     s.add_argument("--top", type=int, default=12)
     s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("density", help="beats with no visual move (only a cut or nothing), per song part")
+    s.add_argument("--min", type=float, default=0.5, help="kick/snare strength that counts as a beat")
+    s.add_argument("--parts", default="verse,build,drop", help="parts where every beat needs a move")
+    s.add_argument("--target", type=float, help="share of beats with a move (default: sample library, at least 0.6)")
+    s.add_argument("--style", help="take the target from this style instead of the whole library")
+    s.add_argument("--show", type=int, default=25)
+    s.add_argument("--fill", action="store_true", help="add light rotating moves on every gap (then improve them)")
+    s.set_defaults(fn=cmd_density)
+
+    s = sub.add_parser("still", help="save a frame of a video as a picture in assets/stills (photo cards, collages)")
+    s.add_argument("src")
+    s.add_argument("--at", type=float, required=True, help="seconds into the video")
+    s.add_argument("--name")
+    s.set_defaults(fn=cmd_still)
 
     s = sub.add_parser("commons", help='free-licence pictures: commons "storm clouds", then commons get N')
     s.add_argument("what", nargs="*")

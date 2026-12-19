@@ -18,7 +18,7 @@ import numpy as np
 import va_video
 
 DRAWN_FX = {"fire", "rim", "glow", "rays"}
-GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush"}
+GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush", "photo", "viewfinder", "grid"}
 WHY = {
     "NO_PERSON": "fire with no person in frame",
     "OFF_PERSON": "fire away from the person (patches not growing from the outline)",

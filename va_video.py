@@ -161,11 +161,16 @@ EFFECTS = {
     "hush": (4, "quiet before the drop: darker, greyer, softer, cut off sharply by the drop"),
     "freeze": (6, "freeze frame: holds the picture of its first frame (timeline does not shift)"),
     "velocity": (60, "speed ramp inside each shot (cuts stay on their beats): --curve outin|inout|in|out"),
+    "photo": (12, "photo card: the frame as a printed photo with a white border over a dark blurred copy "
+                  "(--mode left|right|straight tilt). With freeze + flash it is a camera shot: preset snapshot"),
+    "viewfinder": (24, "camera viewfinder over the frame: corner brackets, centre cross, blinking REC, thirds"),
+    "grid": (8, "the frame tiled 2x2 or 3x3 like a collage wall (--mode 2|3)"),
 }
 PRESETS = {
     "drop": ["flash", "zoom", "shake", "rgb"],
     "hit": ["zoom", "rgb"],
     "accent": ["flash", "zoom"],
+    "snapshot": ["flash", "freeze", "photo"],
 }
 
 
@@ -264,12 +269,88 @@ def apply_effects(img, f, effects, fps, ctx=None):
             a = min(1.0, s)
             mix = soft * (1 - 0.7 * a) + g3 * 0.7 * a
             out = np.clip(mix * (1 - 0.45 * a), 0, 255).astype(np.uint8)
+        elif t == "photo":
+            out = _photo(out, p, L, s, e.get("mode", "left"), unit)
+        elif t == "viewfinder":
+            out = _viewfinder(out, p, s, unit)
+        elif t == "grid":
+            n = 3 if str(e.get("mode", "2")) == "3" else 2
+            hh, ww = out.shape[:2]
+            small = cv2.resize(out, (ww // n, hh // n), interpolation=cv2.INTER_AREA)
+            tile = np.vstack([np.hstack([small] * n)] * n)
+            tile = cv2.resize(tile, (ww, hh), interpolation=cv2.INTER_LINEAR)
+            gap = max(1, int(round(3 * unit)))
+            for k in range(1, n):
+                tile[k * hh // n - gap // 2:k * hh // n + gap - gap // 2, :] = 0
+                tile[:, k * ww // n - gap // 2:k * ww // n + gap - gap // 2] = 0
+            a = min(1.0, s)
+            out = (out.astype(np.float32) * (1 - a) + tile.astype(np.float32) * a).astype(np.uint8)
         elif t == "blur":
             acc = out.astype(np.float32)
             n = 6
             for k in range(1, n):
                 acc += _warp(out, 1 + 0.025 * k * s * env, 0, 0, 0).astype(np.float32)
             out = (acc / n).astype(np.uint8)
+    return out
+
+
+def _photo(img, p, L, s, mode, unit):
+    """The frame as a printed photo: white border, slight tilt, shadow, over a dark blurred copy."""
+    import cv2
+    h, w = img.shape[:2]
+    pop = min(1.0, (p + 1) / 3.0)                         # pops in over 3 frames
+    bg = cv2.GaussianBlur(img, (0, 0), 12 * unit + 1).astype(np.float32) * (1 - 0.55 * min(1.0, s))
+    scale = 1.0 - (1.0 - 0.74) * pop
+    ang = {"left": -5.0, "right": 5.0}.get(mode, 0.0) * pop
+    bw = max(2, int(round(14 * unit)))
+    cw, ch = int(w * scale), int(h * scale)
+    card = cv2.resize(img, (cw, ch), interpolation=cv2.INTER_AREA)
+    card = cv2.copyMakeBorder(card, bw, bw * 3, bw, bw, cv2.BORDER_CONSTANT, value=(245, 243, 236))
+    canvas = np.zeros((h, w, 3), np.float32)
+    alpha = np.zeros((h, w), np.float32)
+    y0 = (h - card.shape[0]) // 2
+    x0 = (w - card.shape[1]) // 2
+    ys, xs = max(0, y0), max(0, x0)
+    ye, xe = min(h, y0 + card.shape[0]), min(w, x0 + card.shape[1])
+    canvas[ys:ye, xs:xe] = card[ys - y0:ye - y0, xs - x0:xe - x0]
+    alpha[ys:ye, xs:xe] = 1.0
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), ang, 1.0)
+    canvas = cv2.warpAffine(canvas, M, (w, h), flags=cv2.INTER_LINEAR)
+    alpha = cv2.warpAffine(alpha, M, (w, h), flags=cv2.INTER_LINEAR)
+    sh = cv2.GaussianBlur(np.roll(np.roll(alpha, int(6 * unit), 0), int(6 * unit), 1), (0, 0), 8 * unit + 1)
+    bg = bg * (1 - 0.6 * sh[..., None])
+    out = bg * (1 - alpha[..., None]) + canvas * alpha[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _viewfinder(img, p, s, unit):
+    """Camera viewfinder: corner brackets, centre cross, thirds, blinking REC dot, soft vignette."""
+    import cv2
+    h, w = img.shape[:2]
+    out = img.copy()
+    yy, xx = np.mgrid[0:h, 0:w]
+    v = 1 - 0.35 * min(1.0, s) * (((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2) / 2
+    out = np.clip(out.astype(np.float32) * v[..., None], 0, 255).astype(np.uint8)
+    c = (255, 255, 255)
+    t = max(1, int(round(3 * unit)))
+    m = int(round(40 * unit))
+    L = int(round(70 * unit))
+    for (x, y, dx, dy) in ((m, m, 1, 1), (w - m, m, -1, 1), (m, h - m, 1, -1), (w - m, h - m, -1, -1)):
+        cv2.line(out, (x, y), (x + dx * L, y), c, t, cv2.LINE_AA)
+        cv2.line(out, (x, y), (x, y + dy * L), c, t, cv2.LINE_AA)
+    k = int(round(18 * unit))
+    cv2.line(out, (w // 2 - k, h // 2), (w // 2 + k, h // 2), c, t, cv2.LINE_AA)
+    cv2.line(out, (w // 2, h // 2 - k), (w // 2, h // 2 + k), c, t, cv2.LINE_AA)
+    thin = out.copy()
+    for k3 in (1, 2):
+        cv2.line(thin, (w * k3 // 3, m), (w * k3 // 3, h - m), c, 1, cv2.LINE_AA)
+        cv2.line(thin, (m, h * k3 // 3), (w - m, h * k3 // 3), c, 1, cv2.LINE_AA)
+    out = cv2.addWeighted(thin, 0.35, out, 0.65, 0)
+    if (p // 8) % 2 == 0:
+        r = max(3, int(round(10 * unit)))
+        cv2.circle(out, (m + L + 3 * r, m + r + t), r, (235, 40, 40), -1, cv2.LINE_AA)
+        cv2.putText(out, "REC", (m + L + 5 * r, m + 2 * r + t), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8 * unit, c, max(1, t - 1), cv2.LINE_AA)
     return out
 
 

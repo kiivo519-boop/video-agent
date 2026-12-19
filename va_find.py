@@ -22,6 +22,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INDEX_VERSION = 2
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".bmp")
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mts", ".m2ts", ".wmv", ".flv", ".3gp")
 
 CLIP_BASE = os.environ.get("VA_CLIP_URL", "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/")
@@ -227,7 +228,7 @@ def list_videos(paths):
         if os.path.isdir(p):
             for root, _, files in os.walk(p):
                 for f in sorted(files):
-                    if f.lower().endswith(VIDEO_EXT) and not f.startswith("."):
+                    if f.lower().endswith(VIDEO_EXT + IMAGE_EXT) and not f.startswith("."):
                         out.append(os.path.join(root, f))
         elif os.path.isfile(p):
             out.append(p)
@@ -247,7 +248,7 @@ def _hue_name(hsv):
 
 
 def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True, clip=None, log=print):
-    """Index one video (cached by file). Returns the index file path."""
+    """Index one video or picture (cached by file). Returns the index file path."""
     import cv2
     import va_audio
     import va_video
@@ -259,6 +260,8 @@ def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True,
             has_clip = "clip" in z.files
         if has_clip or not use_clip:
             return out
+    if path.lower().endswith(IMAGE_EXT):
+        return _index_image(path, out, use_clip, use_person, clip, log)
     info = va_video.probe(path)
     if "width" not in info:
         log(f"  skip (no video): {path}")
@@ -347,6 +350,45 @@ def index_video(path, cache_dir, sample_fps=2.0, use_clip=True, use_person=True,
     return out
 
 
+def _index_image(path, out, use_clip, use_person, clip, log):
+    """A picture (asset, still, screenshot): one row, one 'shot'."""
+    import cv2
+    bgr = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+    if bgr is None:
+        log(f"  skip (can't read): {path}")
+        return None
+    h0, w0 = bgr.shape[:2]
+    W = 320
+    H = max(2, int(round(W * h0 / w0)))
+    fr = cv2.cvtColor(cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+    hsv = cv2.cvtColor(fr, cv2.COLOR_RGB2HSV)
+    gray = cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY)
+    row = {"t": 0.0, "shot": 0, "luma": float(gray.mean() / 255), "sat": float(hsv[..., 1].mean() / 255),
+           "hue": _hue_name(hsv), "sharp": float(cv2.Laplacian(gray, cv2.CV_32F).var()), "motion": 0.0}
+    person_ok, err = False, None
+    if use_person:
+        try:
+            import va_fx2
+            m = va_fx2.person_mask(fr)
+            row["person"] = round(float((m > 0.5).mean()), 3)
+            person_ok = True
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(cv2.resize(fr, (192, max(2, int(round(192 * H / W))))),
+                                                cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+    data = {"meta": np.frombuffer(json.dumps({
+        "src": path, "duration": 0.0, "fps": 0, "sample_fps": 0, "image": True, "size": [w0, h0],
+        "shots": [[0.0, 0.0]], "rows": [row], "person_ok": person_ok, "person_error": err,
+        "version": INDEX_VERSION}, ensure_ascii=True).encode(), np.uint8),
+        "thumb_len": np.array([len(jpg)], np.int64), "thumbs": np.frombuffer(jpg.tobytes(), np.uint8)}
+    if use_clip:
+        clip = clip or Clip()
+        data["clip"] = clip.images([fr]).astype(np.float16)
+    np.savez_compressed(out + ".tmp.npz", **data)
+    os.replace(out + ".tmp.npz", out)
+    return out
+
+
 def load_index(path):
     with np.load(path, allow_pickle=False) as z:
         meta = json.loads(bytes(z["meta"]).decode())
@@ -420,7 +462,7 @@ def search(indexes, query=None, near=None, filters=None, top=12, min_len=0.0, cl
         emb = m["clip"]
         for i, r in enumerate(m["rows"]):
             s0, s1 = m["shots"][r["shot"]]
-            if s1 - s0 < min_len or not _keep(r, filters):
+            if (not m.get("image") and s1 - s0 < min_len) or not _keep(r, filters):
                 continue
             score = float(emb[i] @ q) if (q is not None and emb is not None) else None
             cands.append((m, i, r, score))

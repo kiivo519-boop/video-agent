@@ -128,7 +128,37 @@ def analyze_edit(video, fps=None):
             })
         return rows
 
+    # freeze frames: the picture stands still for 4+ frames inside a shot
+    dd = np.array([st["diff"] for st in stats], dtype=float)
+    freezes, run = [], 0
+    cutset = set(cut_frames)
+    for i in range(1, n):
+        if dd[i] < 0.35 and i not in cutset:
+            run += 1
+        else:
+            if run >= 4:
+                freezes.append({"frame": i - run, "len": run, "part": sec_of(i - run)})
+            run = 0
+    # what happens on every strong beat: the density of visual moves
+    beat_rows = []
+    for e in ev:
+        if not ((e["kind"] in ("kick", "snare") and e["s"] >= 0.5) or e["kind"] in ("accent", "drop")):
+            continue
+        f = e["frame"]
+        mv = []
+        if any(abs(c - f) <= 1 for c in cut_frames):
+            mv.append("cut")
+        if any(abs(r["frame"] - f) <= 2 for r in fl_rows):
+            mv.append("flash")
+        if any(abs(r["frame"] - f) <= 2 for r in zrows):
+            mv.append("zoom")
+        if f < n and jit[max(0, f - 1):f + 4].max() > 6:
+            mv.append("shake")
+        if any(fz["frame"] - 2 <= f <= fz["frame"] + fz["len"] for fz in freezes):
+            mv.append("freeze")
+        beat_rows.append({"frame": f, "kind": e["kind"], "part": sec_of(f), "moves": mv})
     return {
+        "freezes": freezes, "beats": beat_rows,
         "video": os.path.basename(video), "fps": fps, "frames": n, "beat_s": round(beat, 3),
         "sections": [{k: s[k] for k in ("kind", "f0", "f1")} for s in secs],
         "cuts": cut_rows, "shots": [int(x) for x in shots], "flashes": fl_rows, "zooms": zrows,
@@ -188,6 +218,12 @@ def build_profile(analyses, name):
         "on_drop": {f: tr_share("drops", f) for f in ("cut", "flash", "zoom", "shake")},
         "on_accent": {f: tr_share("accents", f) for f in ("cut", "flash", "zoom", "shake")},
     }
+    beats = [b for a in analyses for b in a.get("beats", [])]
+    if beats:
+        prof["density"] = round(sum(1 for b in beats if set(b["moves"]) - {"cut"}) / len(beats), 2)
+        prof["beats_cut_only"] = round(sum(1 for b in beats if b["moves"] == ["cut"]) / len(beats), 2)
+        prof["beats_nothing"] = round(sum(1 for b in beats if not b["moves"]) / len(beats), 2)
+        prof["freezes_per_10s"] = round(10 * sum(len(a.get("freezes", [])) for a in analyses) / max(0.1, total_s), 2)
     prof["summary"] = summary(prof)
     return prof
 
@@ -220,6 +256,10 @@ def summary(p):
     lines.append(f"Вспышки {p['flashes_per_10s']} на 10 с; резкие зумы {p['zooms_per_10s']} на 10 с "
                  f"(вместе с движением камеры в самих исходниках); тряска в {int(p['shake_share'] * 100)}% кадров.")
     lines.append(f"Цвет: насыщенность {p['color']['saturation']}, ч/б {int(p['color']['bw_share'] * 100)}% кадров.")
+    if p.get("density") is not None:
+        lines.append(f"Плотность: на {int(p['density'] * 100)}% сильных битов есть ход кроме склейки "
+                     f"(только склейка {int(p['beats_cut_only'] * 100)}%, ничего {int(p['beats_nothing'] * 100)}%); "
+                     f"стоп-кадры {p['freezes_per_10s']} на 10 с.")
     return lines
 
 
@@ -281,10 +321,59 @@ def plan_cuts(events, sections, fps, prof, total):
     return cuts
 
 
+def style_dirs(bundled):
+    """The person's sample library first (kept across plugin updates), then the bundled styles."""
+    lib = os.environ.get("VA_STYLES") or os.path.join(os.path.expanduser("~"), ".video-agent", "styles")
+    return [lib, bundled]
+
+
 def load_profile(d, name):
-    p = os.path.join(d, f"{name}.json")
-    with open(p, encoding="utf-8") as f:
-        return json.load(f)
+    """d: bundled styles folder. Looks in the library first. name 'all' = the whole library merged."""
+    if name == "all":
+        return library_profile(d)
+    for x in style_dirs(d):
+        p = os.path.join(x, f"{name}.json")
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+    raise SystemExit(f"No style '{name}'. See: python va.py style list")
+
+
+def list_profiles(d):
+    seen, out = set(), []
+    for x in style_dirs(d):
+        if os.path.isdir(x):
+            for f in sorted(os.listdir(x)):
+                if f.endswith(".json") and f[:-5] not in seen:
+                    seen.add(f[:-5])
+                    out.append((f[:-5], os.path.join(x, f)))
+    return out
+
+
+def library_profile(d):
+    """Every sample the agent was ever shown, as one profile: ideas come from all of them."""
+    profs = []
+    for name, path in list_profiles(d):
+        with open(path, encoding="utf-8") as f:
+            profs.append(json.load(f))
+    if not profs:
+        return None
+    w = [max(1.0, p.get("seconds", 1.0)) for p in profs]
+
+    def avg(get):
+        vals = [(get(p), wi) for p, wi in zip(profs, w) if get(p) is not None]
+        return round(sum(v * wi for v, wi in vals) / sum(wi for _, wi in vals), 2) if vals else None
+    out = dict(max(profs, key=lambda p: p.get("seconds", 0)))      # cut grid etc. from the biggest sample
+    out["name"] = "all"
+    out["edits"] = [e for p in profs for e in p.get("edits", [])]
+    out["seconds"] = round(sum(p.get("seconds", 0) for p in profs), 1)
+    for k in ("flashes_per_10s", "zooms_per_10s", "density", "freezes_per_10s"):
+        out[k] = avg(lambda p, k=k: p.get(k))
+    for grp in ("on_drop", "on_accent"):
+        out[grp] = {f: avg(lambda p, f=f, grp=grp: (p.get(grp) or {}).get(f)) for f in ("cut", "flash", "zoom", "shake")}
+    out.pop("_analyses", None)
+    out["summary"] = [f"Библиотека: {len(profs)} стил(ей), {len(out['edits'])} эдит(ов), {out['seconds']} с."] + summary(out)
+    return out
 
 
 # ----------------------------------------------------------------------------- ideas
@@ -317,6 +406,13 @@ IDEAS = [
      ["fx add rgb --at f{snare} --len 4 --s 0.8"]),
     ("bounce_shake", "camera", {"drop"}, None, "Тряска с отскоком на акцентах",
      ["fx add shake --at f{acc} --len 8 --ease bounce --s 0.8"]),
+    ("snapshot_acc", "photo", {"drop", "verse", "break"}, None,
+     "Фото-карточка на акценте: вспышка, стоп-кадр, кадр как напечатанный снимок",
+     ["fx add snapshot --at f{acc} --mode left"]),
+    ("viewfinder_part", "overlay", {"intro", "verse", "build"}, None, "Видоискатель камеры поверх части (REC, рамка)",
+     ["fx add viewfinder --at f{f0} --to f{f1} --s 0.8"]),
+    ("grid_snare", "collage", {"drop", "verse"}, None, "Сетка 3x3 из кадра на малом барабане, как стена из фото",
+     ["fx add grid --at f{snare} --mode 3 --len 4"]),
     ("push_verse", "camera", {"intro", "verse", "break"}, None, "Медленный наезд через всю часть",
      ["fx add push --at f{f0} --to f{f1} --s 0.8 --ease inout"]),
 ]
