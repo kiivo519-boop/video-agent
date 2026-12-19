@@ -107,7 +107,11 @@ def audio_source(proj):
     return None, 0.0
 
 
-def overview(proj, events, out_png, f0, f1, cuts=(), fx=(), px_per_frame=None):
+SEC_COL = {"intro": (90, 60, 40), "verse": (110, 90, 40), "build": (40, 110, 200), "drop": (40, 40, 200),
+           "break": (90, 90, 90), "outro": (120, 60, 110)}
+
+
+def overview(proj, events, out_png, f0, f1, cuts=(), fx=(), px_per_frame=None, intensity=None):
     """Spectrogram of [f0, f1) with hits, planned cuts and effects drawn on it."""
     import cv2
     fps = proj["fps"]
@@ -152,4 +156,28 @@ def overview(proj, events, out_png, f0, f1, cuts=(), fx=(), px_per_frame=None):
         _txt(img, f"{t}s f{int(t * fps)}", x + 2, Hs + 110, 0.35)
         t += step
     _txt(img, "lines: red=kick magenta=accent yellow=drop | white=cut green=effect", 22, Hs + 66 + 54, 0.33)
-    cv2.imwrite(out_png, img)
+    extra = []
+    if proj.get("sections"):
+        import va_sections
+        band = np.full((46, img.shape[1], 3), 20, np.uint8)
+        for s in proj["sections"]:
+            a = 20 + max(0, s["f0"] - f0) * ppf
+            b = 20 + min(n, s["f1"] - f0) * ppf
+            if b <= a:
+                continue
+            cv2.rectangle(band, (a, 4), (b - 1, 26), SEC_COL.get(s["kind"], (80, 80, 80)), -1)
+            _txt(band, s["name"], a + 3, 20, 0.4)
+        # level curve
+        pts = [(20 + k * ppf, 44 - int(14 * va_sections.level(proj["sections"], f0 + k))) for k in range(n)]
+        for p0, p1 in zip(pts[:-1], pts[1:]):
+            cv2.line(band, p0, p1, (200, 200, 200), 1)
+        extra.append(band)
+    if intensity is not None:
+        lane = np.full((70, img.shape[1], 3), 20, np.uint8)
+        mx = max(0.05, max(intensity))
+        pts = [(20 + k * ppf, 64 - int(56 * v / mx)) for k, v in enumerate(intensity[:n])]
+        for p0, p1 in zip(pts[:-1], pts[1:]):
+            cv2.line(lane, p0, p1, (80, 255, 120), 1)
+        _txt(lane, "how strongly effects change the picture, frame by frame", 22, 12, 0.35)
+        extra.append(lane)
+    cv2.imwrite(out_png, np.vstack([img] + extra) if extra else img)

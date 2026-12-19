@@ -17,7 +17,7 @@ import numpy as np
 
 import va_video
 
-GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur"}
+GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush"}
 WHY = {
     "NO_PERSON": "fire with no person in frame",
     "OFF_PERSON": "fire away from the person (patches not growing from the outline)",
@@ -162,3 +162,16 @@ def sheet(proj, ctx, video, f_off, mos, out_png, tile=220):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
     cv2.imwrite(out_png, np.vstack([head] + rows))
     return out_png
+
+
+def intensity(proj, video, f_off=0, w=160):
+    """How much the effects change each frame (0..1): mean colour difference render vs clean frame."""
+    fps = proj["fps"]
+    W, H = proj["size"]
+    h = max(2, int(round(w * H / W)) // 2 * 2)
+    info = va_video.probe(video)
+    n = int(round(info.get("video_duration", info["duration"]) * fps))
+    out = []
+    for r, c in zip(va_video.decode(video, fps, w, h, nframes=n), va_video.FrameSource(proj, w, h).frames(f_off, f_off + n)):
+        out.append(float(np.abs(r.astype(np.int16) - c.astype(np.int16)).mean()) / 255)
+    return out

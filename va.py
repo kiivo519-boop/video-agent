@@ -541,7 +541,11 @@ def cmd_overview(a):
     os.makedirs(os.path.join(d, "looks"), exist_ok=True)
     out = os.path.join(d, "looks", f"overview_f{f0}-f{f1}.png")
     cuts = [c["start"] for c in p.get("clips", []) if c["start"] > 0] + sorted(p.get("_base_cuts", ()))
-    va_look.overview(p, ev, out, f0, f1, cuts, p.get("effects", []))
+    inten = None
+    if a.render:
+        import va_qc
+        inten = va_qc.intensity(p, a.render, f0)
+    va_look.overview(p, ev, out, f0, f1, cuts, p.get("effects", []), intensity=inten)
     print(f"Picture: {out}")
 
 
@@ -559,6 +563,8 @@ def _chunk_key(p, f0, f1, w, h):
         st = os.stat(c["src"])
         c["_m"] = [st.st_size, int(st.st_mtime)]
     rel["fx"] = [e for e in p.get("effects", []) if e["frame"] < f1 and e["frame"] + e["len"] > f0]
+    if p.get("sections") and p.get("section_levels", True):
+        rel["sec"] = [s for s in p["sections"] if s["f1"] > f0 and s["f0"] < f1]
     return hashlib.sha1(json.dumps(rel, sort_keys=True, default=str).encode()).hexdigest()[:10]
 
 
@@ -653,6 +659,137 @@ def cmd_qc(a):
         print(f"\nPicture of the worst frame of each moment: {out}")
     print("Fix: the cutout track already fades fire/rim/bgdark where the cutout is unreliable (gate). "
           "For what is left, lower or cut the effect there: python va.py fx set eN --s 0.5, or split it with --to.")
+
+
+def cmd_sections(a):
+    import va_sections
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    if a.action in ("detect", "show") and (a.action == "detect" or not p.get("sections")):
+        src, start = audio_src(p)
+        dur = p.get("music", {}).get("dur") if p.get("music") else None
+        if p.get("base") and not p.get("music"):
+            dur = None
+        p["sections"] = va_sections.detect(src, start, dur, fps, hits(p)["events"])
+        save(p, "sections detect")
+    elif a.action == "set":
+        secs = p.get("sections") or sys.exit("No sections yet: python va.py sections detect")
+        i = a.index - 1
+        if not (0 <= i < len(secs)):
+            sys.exit(f"Section number 1..{len(secs)}")
+        s = secs[i]
+        if a.kind:
+            s["kind"] = a.kind
+            s["level"] = list(va_sections.LEVELS[a.kind])
+        if a.level:
+            s["level"] = [float(x) for x in a.level.split(",")] if "," in a.level else [float(a.level)] * 2
+        if a.start:
+            nf = parse_frame(p, a.start)
+            s["f0"] = nf
+            if i > 0:
+                secs[i - 1]["f1"] = nf
+        n = 0
+        for x in secs:
+            if x["kind"] == "drop":
+                n += 1
+            x["name"] = f"drop{n}" if x["kind"] == "drop" else x["kind"]
+        save(p, f"sections set {a.index}")
+    elif a.action in ("on", "off"):
+        p["section_levels"] = a.action == "on"
+        save(p, f"section levels {a.action}")
+    secs = p.get("sections", [])
+    print(f"Song parts (effects strength follows the level; levels {'ON' if p.get('section_levels', True) else 'OFF'}):")
+    for i, s in enumerate(secs, 1):
+        l0, l1 = s["level"]
+        lv = f"{l0:.2f}" if l0 == l1 else f"{l0:.2f}->{l1:.2f}"
+        print(f"  {i}. {s['name']:<7} f{s['f0']}-f{s['f1']}  {s['f0'] / fps:6.2f}-{s['f1'] / fps:6.2f}s  level {lv}  loud {s['loud_db']} dB")
+    print("Change one: python va.py sections set 2 --kind build | --level 0.3,0.9 | --start 1.5 ; "
+          "auto plan from them: python va.py arrange")
+
+
+def cmd_arrange(a):
+    """Starting plan from song parts and hits. The agent then looks at each edit and fixes it."""
+    import va_sections
+    d = proj_dir(a)
+    p = load(d)
+    fps = p["fps"]
+    if not p.get("sections"):
+        a2 = argparse.Namespace(**vars(a))
+        a2.action = "detect"
+        cmd_sections(a2)
+        p = load(d)
+    ev = hits(p)["events"]
+    secs = p["sections"]
+    total = va_video.total_frames(p) or secs[-1]["f1"]
+    fx = [] if a.replace else p.get("effects", [])
+    n0 = len(fx)
+
+    def add(t, f, ln, s=1.0, **kw):
+        x = {"id": f"e{len(fx) + 1}", "type": t, "frame": int(f), "len": int(max(1, ln)), "s": s, "auto": True}
+        x.update(kw)
+        fx.append(x)
+
+    def hits_in(kind, f0, f1, min_s=0.0):
+        return [e for e in ev if e["kind"] == kind and f0 <= e["frame"] < f1 and e["s"] >= min_s]
+
+    heavy = not a.light
+    for s in secs:
+        k, f0, f1 = s["kind"], s["f0"], min(s["f1"], total)
+        if f1 <= f0:
+            continue
+        if k in ("intro", "verse", "break"):
+            if heavy:
+                add("glow", f0, f1 - f0, 0.8, pulse="kick", note=k)
+            for e in hits_in("accent", f0, f1):
+                add("zoom", e["frame"], 6, 0.6, snap=f"accent {e['t']:.3f}s", note=f"{k} accent")
+                if heavy:
+                    add("rim", e["frame"], 10, 1.0, color=[80, 220, 255], snap=f"accent {e['t']:.3f}s")
+        elif k == "build":
+            add("riser", f0, f1 - f0 - a.hush, 1.0, note="build-up")
+            if heavy:
+                add("glow", f0, f1 - f0 - a.hush, 0.8, pulse="kick")
+                add("rays", f0, f1 - f0 - a.hush, 0.8, pulse="kick")
+                add("rim", f0, f1 - f0 - a.hush, 0.8, pulse="kick", color=[255, 70, 40], note="red outline teases the drop")
+            if a.hush:
+                add("hush", f1 - a.hush, a.hush, 1.0, fixed=True, note="quiet before the drop")
+        elif k == "drop":
+            add("flash", f0, 5, 1.0, fixed=True, note=s["name"])
+            add("zoom", f0, 6, 1.0, fixed=True)
+            add("shake", f0, 8, 1.0, fixed=True)
+            add("rgb", f0, 6, 1.0, fixed=True)
+            if heavy:
+                add("fire", f0, f1 - f0, 1.3, pulse="strong", height=1.4, note=f"{s['name']} fire")
+                add("bgdark", f0, f1 - f0, 0.7)
+                add("glow", f0, f1 - f0, 0.5, pulse="kick")
+            last = -99
+            for e in hits_in("accent", f0 + 6, f1):
+                add("flash", e["frame"], 5, 0.8, snap=f"accent {e['t']:.3f}s", note="accent")
+                add("zoom", e["frame"], 6, 0.8)
+                if heavy:
+                    add("rays", e["frame"], 12, 1.4, length=1.4)
+                    add("rim", e["frame"], 10, 1.2, color=[80, 220, 255])
+                last = e["frame"]
+            # small punches on the strongest kicks, not too dense, away from accents
+            prev = f0 + 6
+            for e in hits_in("kick", f0 + 8, f1, a.kick_min):
+                if e["frame"] - prev >= a.kick_gap and abs(e["frame"] - last) > 4 and \
+                        all(abs(e["frame"] - x["frame"]) > 4 for x in fx if x.get("note") == "accent"):
+                    add("zoom", e["frame"], 4, 0.35, snap=f"kick {e['t']:.3f}s", note="kick punch")
+                    prev = e["frame"]
+        elif k == "outro":
+            if heavy:
+                add("glow", f0, f1 - f0, 0.7)
+            add("bw", max(f0, f1 - 20), min(20, f1 - f0), 1.0, note="fade to b/w at the end")
+    for i, x in enumerate(fx, 1):
+        x["id"] = f"e{i}"
+    p["effects"] = fx
+    save(p, f"arrange ({len(fx) - n0} effects added)")
+    print(f"Added {len(fx) - n0} effects from {len(secs)} song parts. Look at each drop and build:")
+    for s in secs:
+        if s["kind"] in ("drop", "build"):
+            print(f"  python va.py look f{s['f0']}")
+    print("Then: python va.py check --kinds accent,drop ; render --preview 480 ; qc")
 
 
 def cmd_undo(a):
@@ -782,7 +919,24 @@ def main():
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_qc)
 
+    s = sub.add_parser("sections", help="song parts: intro, verse, build, drop, break, outro, each with its effect level")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "detect", "set", "on", "off"])
+    s.add_argument("index", nargs="?", type=int)
+    s.add_argument("--kind", choices=["intro", "verse", "build", "drop", "break", "outro"])
+    s.add_argument("--level", help="one number, or start,end (e.g. 0.3,0.9)")
+    s.add_argument("--start", help="move the part's start (seconds or fN)")
+    s.set_defaults(fn=cmd_sections)
+
+    s = sub.add_parser("arrange", help="starting plan of effects from song parts and hits")
+    s.add_argument("--replace", action="store_true", help="drop the current effects first")
+    s.add_argument("--light", action="store_true", help="no fire/rays/glow/rim/bgdark (fast)")
+    s.add_argument("--hush", type=int, default=4, help="frames of quiet before each drop (0 = none)")
+    s.add_argument("--kick-min", type=float, default=0.85, help="kicks at least this strong get a small punch in drops")
+    s.add_argument("--kick-gap", type=int, default=16, help="at least this many frames between kick punches")
+    s.set_defaults(fn=cmd_arrange)
+
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
+    s.add_argument("--render", help="also draw how strongly effects change each frame in this render")
     s.add_argument("--from", dest="frm")
     s.add_argument("--to")
     s.set_defaults(fn=cmd_overview)

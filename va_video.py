@@ -136,6 +136,9 @@ EFFECTS = {
     "invert": (3, "inverted colours"),
     "bw": (15, "black and white, fades back to colour in the last quarter"),
     "blur": (5, "zoom blur burst"),
+    "push": (60, "slow push-in over the whole length (builds)"),
+    "riser": (60, "build-up: push-in, colour split and shake that grow until the end"),
+    "hush": (4, "quiet before the drop: darker, greyer, softer, cut off sharply by the drop"),
 }
 PRESETS = {
     "drop": ["flash", "zoom", "shake", "rgb"],
@@ -169,6 +172,11 @@ def apply_effects(img, f, effects, fps, ctx=None):
     import va_fx2
     out = img
     active = [e for e in effects if 0 <= f - e["frame"] < e["len"]]
+    lvl = ctx.level(f) if ctx is not None else 1.0
+    if lvl != 1.0:
+        # song structure: each part has its own strength (contrast before / after drops)
+        active = [e if e.get("fixed") or e["type"] == "hush" else dict(e, s=e.get("s", 1.0) * lvl) for e in active]
+    effects = active
     heavy = sorted([e for e in active if e["type"] in va_fx2.HEAVY], key=lambda e: HEAVY_ORDER.index(e["type"]))
     if heavy:
         if ctx is None:
@@ -223,6 +231,26 @@ def apply_effects(img, f, effects, fps, ctx=None):
             fade = 1.0 if p < 0.75 * L else max(0.0, (L - p) / (0.25 * L))
             a = min(1.0, s) * fade
             out = (out.astype(np.float32) * (1 - a) + g.astype(np.float32) * a).astype(np.uint8)
+        elif t == "push":
+            x = p / max(1, L - 1)
+            out = _warp(out, 1 + 0.12 * s * x * x, 0, 0, 0)
+        elif t == "riser":
+            x = p / max(1, L - 1)
+            g = x ** 1.8
+            rng = np.random.default_rng(500 + p)
+            amp = 10 * unit * s * g
+            out = _warp(out, 1 + 0.10 * s * g, float(rng.uniform(-1, 1) * 1.2 * s * g),
+                        float(rng.uniform(-1, 1) * amp), float(rng.uniform(-1, 1) * amp))
+            sh = int(round(10 * unit * s * g))
+            if sh:
+                out = np.dstack([np.roll(out[..., 0], -sh, axis=1), out[..., 1], np.roll(out[..., 2], sh, axis=1)])
+        elif t == "hush":
+            g = cv2.cvtColor(out, cv2.COLOR_RGB2GRAY)
+            g3 = np.dstack([g, g, g]).astype(np.float32)
+            soft = cv2.GaussianBlur(out, (0, 0), 1.5).astype(np.float32)
+            a = min(1.0, s)
+            mix = soft * (1 - 0.7 * a) + g3 * 0.7 * a
+            out = np.clip(mix * (1 - 0.45 * a), 0, 255).astype(np.uint8)
         elif t == "blur":
             acc = out.astype(np.float32)
             n = 6

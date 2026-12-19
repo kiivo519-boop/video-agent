@@ -93,6 +93,7 @@ class Ctx:
 
     def __init__(self, events, cache_dir, fps, proj=None, raw_masks=False):
         self.fps = fps
+        self.sections = (proj or {}).get("sections") if (proj or {}).get("section_levels", True) else None
         self.masks = MaskCache(cache_dir)
         self.track = None
         if proj is not None and not raw_masks:
@@ -117,6 +118,13 @@ class Ctx:
         if self.track is not None:
             return self.track.mask(f)
         return self.masks.get(f, img)
+
+    def level(self, f):
+        """Strength of effects at frame f from the song part (1 when there are no sections)."""
+        if not self.sections:
+            return 1.0
+        import va_sections
+        return va_sections.level(self.sections, f)
 
     def gate(self, f):
         """0..1: how much to trust the person mask here (1 when the track is off)."""
