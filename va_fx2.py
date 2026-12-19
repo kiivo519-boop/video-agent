@@ -95,6 +95,7 @@ class Ctx:
         self.fps = fps
         self.sections = (proj or {}).get("sections") if (proj or {}).get("section_levels", True) else None
         self.masks = MaskCache(cache_dir)
+        self.motion_blur = (proj or {}).get("motion_blur", True)
         self.track = None
         if proj is not None and not raw_masks:
             import va_track

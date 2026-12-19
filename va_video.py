@@ -139,6 +139,7 @@ EFFECTS = {
     "push": (60, "slow push-in over the whole length (builds)"),
     "riser": (60, "build-up: push-in, colour split and shake that grow until the end"),
     "hush": (4, "quiet before the drop: darker, greyer, softer, cut off sharply by the drop"),
+    "velocity": (60, "speed ramp inside each shot (cuts stay on their beats): --curve outin|inout|in|out"),
 }
 PRESETS = {
     "drop": ["flash", "zoom", "shake", "rgb"],
@@ -185,8 +186,12 @@ def apply_effects(img, f, effects, fps, ctx=None):
             ctx.mask(f, img)            # mask from the clean frame, before anything is drawn on it
         for e in heavy:
             out = va_fx2.apply(out, e, f - e["frame"], e["len"], fps, f, ctx)
+    import va_motion
     h, w = img.shape[:2]
     unit = min(w, h) / 720.0
+    # camera moves first, as one transform with motion blur
+    mb = ctx.motion_blur if ctx is not None and hasattr(ctx, "motion_blur") else True
+    out = va_motion.camera(out, f, effects, motion_blur=mb)
     for e in effects:
         p = f - e["frame"]
         L = e["len"]
@@ -194,20 +199,15 @@ def apply_effects(img, f, effects, fps, ctx=None):
             continue
         s = e.get("s", 1.0)
         t = e["type"]
-        env = _env(p, L)
+        env = va_motion.envelope(p, L, e.get("ease", "punch")) if e.get("ease") else _env(p, L)
+        if t in va_motion.GEO and t != "riser":
+            continue
         if t == "flash":
             a = min(1.0, s * env * 1.1)
             out = (out.astype(np.float32) * (1 - a) + 255 * a).astype(np.uint8)
         elif t == "blackflash":
             a = min(1.0, s * env)
             out = (out.astype(np.float32) * (1 - a)).astype(np.uint8)
-        elif t == "zoom":
-            out = _warp(out, 1 + 0.18 * s * env, 0, 0, 0)
-        elif t == "shake":
-            rng = np.random.default_rng(1000 * e.get("seed", 7) + p)
-            amp = 22 * unit * s * env
-            out = _warp(out, 1 + 0.04 * s * env, float(rng.uniform(-2, 2) * s * env),
-                        float(rng.uniform(-1, 1) * amp), float(rng.uniform(-1, 1) * amp))
         elif t == "rgb":
             sh = int(round(14 * unit * s * env))
             if sh:
@@ -231,16 +231,8 @@ def apply_effects(img, f, effects, fps, ctx=None):
             fade = 1.0 if p < 0.75 * L else max(0.0, (L - p) / (0.25 * L))
             a = min(1.0, s) * fade
             out = (out.astype(np.float32) * (1 - a) + g.astype(np.float32) * a).astype(np.uint8)
-        elif t == "push":
-            x = p / max(1, L - 1)
-            out = _warp(out, 1 + 0.12 * s * x * x, 0, 0, 0)
-        elif t == "riser":
-            x = p / max(1, L - 1)
-            g = x ** 1.8
-            rng = np.random.default_rng(500 + p)
-            amp = 10 * unit * s * g
-            out = _warp(out, 1 + 0.10 * s * g, float(rng.uniform(-1, 1) * 1.2 * s * g),
-                        float(rng.uniform(-1, 1) * amp), float(rng.uniform(-1, 1) * amp))
+        elif t == "riser":          # its camera part is in va_motion; colour split here
+            g = va_motion.ease(e.get("ease", "in"), p / max(1, L - 1))
             sh = int(round(10 * unit * s * g))
             if sh:
                 out = np.dstack([np.roll(out[..., 0], -sh, axis=1), out[..., 1], np.roll(out[..., 2], sh, axis=1)])
@@ -271,6 +263,18 @@ class FrameSource:
         self.fps = proj["fps"]
 
     def frames(self, f0: int, f1: int):
+        """Frames with speed ramps applied (cuts never move)."""
+        import va_motion
+        p = self.p
+        vel = [e for e in p.get("effects", []) if e["type"] == "velocity"]
+        if not vel:
+            yield from self.plain(f0, f1)
+            return
+        cuts = set(p.get("_base_cuts", ())) | {c["start"] for c in p.get("clips", []) if "start" in c}
+        yield from va_motion.remapped(lambda a, b: list(self.plain(a, b)), vel, cuts, f0, f1,
+                                      total_frames(p), flow=self.w >= 200)
+
+    def plain(self, f0: int, f1: int):
         p = self.p
         fps = self.fps
         if p.get("base"):
@@ -287,13 +291,50 @@ class FrameSource:
                 break
             a, b = max(f, pos), min(f1, c_end)
             sp = c.get("speed", 1.0)
-            src_t = c["in"] + (a - pos) / fps * sp
-            yield from decode(c["src"], fps, self.w, self.h, start_s=src_t, nframes=b - a, speed=sp)
+            if c.get("ramp"):
+                yield from self._ramped(c, pos, c_end, a, b)
+            else:
+                src_t = c["in"] + (a - pos) / fps * sp
+                yield from decode(c["src"], fps, self.w, self.h, start_s=src_t, nframes=b - a, speed=sp)
             f = b
             pos = c_end
         while f < f1:   # past the last clip: black
             f += 1
             yield np.zeros((self.h, self.w, 3), np.uint8)
+
+
+def _ramp_pos(curve, avg, x, L):
+    import va_motion
+    return va_motion.ease(curve, x) * L * avg
+
+
+def _ramped_frames(self, c, pos, c_end, a, b):
+    """A clip with a speed curve: it still fills exactly [pos, c_end) on the timeline,
+    but plays avg x as much source, fast/slow along the curve (real slow motion from the source)."""
+    import va_motion
+    fps = self.fps
+    L = c_end - pos
+    curve = c["ramp"].get("curve", "outin")
+    avg = c["ramp"].get("avg", 1.5)
+    g = [_ramp_pos(curve, avg, (k - pos) / L, L) for k in range(a, b + 1)]
+    lo = max(0, int(math.floor(min(g))) - 1)
+    hi = int(math.ceil(max(g))) + 2
+    src = list(decode(c["src"], fps, self.w, self.h, start_s=c["in"] + lo / fps, nframes=hi - lo))
+    for i in range(b - a):
+        gg = g[i]
+        v = abs(g[i + 1] - gg)
+        if v > 1.6:
+            n = int(min(6, math.ceil(v * va_motion.SHUTTER) + 1))
+            acc = np.zeros(src[0].shape, np.float32)
+            for j in range(n):
+                t = gg - v * va_motion.SHUTTER * (1 - (j + 1) / n)
+                acc += va_motion.sample(src, lo, t, set(), flow=False).astype(np.float32)
+            yield (acc / n).astype(np.uint8)
+        else:
+            yield va_motion.sample(src, lo, gg, set(), flow=self.w >= 200)
+
+
+FrameSource._ramped = _ramped_frames
 
 
 def total_frames(proj):

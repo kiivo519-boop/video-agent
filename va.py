@@ -232,6 +232,29 @@ def cmd_hits(a):
     print(f"{len(rows)} rows. Drops and accents are the moments for big effects; kicks for cuts and small punches.")
 
 
+def source_cuts(src, t0, t1, fps=30.0):
+    """Cuts inside a source span (seconds from t0). A clip should not run across one by accident."""
+    import numpy as np
+    n = max(2, int(round((t1 - t0) * fps)))
+    prev = None
+    out = []
+    for i, fr in enumerate(va_video.decode(src, fps, 96, 54, start_s=t0, nframes=n, fit="pad")):
+        g = va_video.thumb_gray(fr)
+        if prev is not None and float(np.abs(g - prev).mean()) > 28:
+            out.append(round(t0 + i / fps, 2))
+        prev = g
+    return out
+
+
+def _warn_source_cuts(p, c):
+    L = c["until"] - c["start"]
+    span = L / p["fps"] * (c["ramp"]["avg"] if c.get("ramp") else c.get("speed", 1.0))
+    cuts = source_cuts(c["src"], c["in"], c["in"] + span)
+    if cuts:
+        print(f"  WARNING {c['id']}: the source has a cut at {', '.join(str(x) + 's' for x in cuts)} inside this clip "
+              f"(it plays {c['in']:.2f}-{c['in'] + span:.2f}s of the source). Move --in, or lower --ramp-avg/--speed.")
+
+
 def cmd_clip(a):
     p = load(proj_dir(a))
     clips = p.setdefault("clips", [])
@@ -239,6 +262,7 @@ def cmd_clip(a):
         for c in clips:
             print(f"{c['id']}: f{c['start']}-f{c['until']} ({(c['until'] - c['start']) / p['fps']:.3f}s)  "
                   f"{os.path.basename(c['src'])} in={c['in']:.3f}s speed={c.get('speed', 1.0)}"
+                  + (f"  ramp {c['ramp']['curve']} x{c['ramp']['avg']}" if c.get("ramp") else "")
                   + (f"  snapped to {c['snap']}" if c.get("snap") else ""))
         if not clips:
             print("No clips. Add one: python va.py clip add VIDEO --in 12.3 --until 3.74 --snap drop")
@@ -255,12 +279,16 @@ def cmd_clip(a):
         c = {"id": next_id(p, "c", "clips"), "src": os.path.abspath(a.src), "in": a.inp, "until": until}
         if a.speed != 1.0:
             c["speed"] = a.speed
+        if a.ramp:
+            c["ramp"] = {"curve": a.ramp, "avg": a.ramp_avg}
         if e:
             c["snap"] = f"{e['kind']} {e['t']:.3f}s"
         if a.note:
             c["note"] = a.note
         clips.append(c)
         save(p, f"clip add {c}")
+        c["start"] = start
+        _warn_source_cuts(p, c)
         print(f"{c['id']}: f{start}-f{until} ({(until - start) / p['fps']:.3f}s), next cut at f{until} = {until / p['fps']:.3f}s"
               + (f", on {e['kind']} at {e['t']:.3f}s" if e else ""))
         print(f"Check it: python va.py look {c['id']}" if len(clips) > 1 else f"Check the cut: python va.py look f{until}")
@@ -285,7 +313,12 @@ def cmd_clip(a):
             c["in"] = a.inp
         if a.speed is not None:
             c["speed"] = a.speed
+        if a.ramp:
+            c["ramp"] = {"curve": a.ramp, "avg": a.ramp_avg}
+        elif a.ramp == "":
+            c.pop("ramp", None)
         save(p, f"clip set {c}")
+        _warn_source_cuts(p, c)
         print(f"{c['id']}: ends at f{c['until']} = {c['until'] / p['fps']:.3f}s, in={c['in']}")
 
 
@@ -328,6 +361,10 @@ def cmd_fx(a):
             x = {"id": next_id(p, "e", "effects"), "type": t, "frame": f, "len": ln, "s": a.s}
             if a.pulse:
                 x["pulse"] = a.pulse
+            if t == "velocity":
+                x["curve"] = a.curve or "outin"
+            elif a.ease:
+                x["ease"] = a.ease
             for k_ in ("height", "length"):
                 if getattr(a, k_, None):
                     x[k_] = getattr(a, k_)
@@ -374,6 +411,10 @@ def cmd_fx(a):
                 e["mode"] = a.mode
             if a.pulse:
                 e["pulse"] = a.pulse
+            if a.curve:
+                e["curve"] = a.curve
+            if a.ease:
+                e["ease"] = a.ease
             if a.to:
                 e["len"] = parse_frame(p, a.to) - e["frame"]
         save(p, f"fx set {a.id}")
@@ -554,7 +595,8 @@ CHUNK = 60
 
 def _chunk_key(p, f0, f1, w, h):
     import va_track
-    rel = {"size": [w, h], "fps": p["fps"], "f": [f0, f1], "masks": p.get("masks", "track"), "mv": va_track.VERSION}
+    rel = {"size": [w, h], "fps": p["fps"], "f": [f0, f1], "masks": p.get("masks", "track"), "mv": va_track.VERSION,
+           "mb": p.get("motion_blur", True), "motion": 2}
     if p.get("base"):
         st = os.stat(p["base"])
         rel["base"] = [p["base"], st.st_size, int(st.st_mtime)]
@@ -792,6 +834,34 @@ def cmd_arrange(a):
     print("Then: python va.py check --kinds accent,drop ; render --preview 480 ; qc")
 
 
+def cmd_shots(a):
+    """Shots of a source video: where each starts and ends, how long, how much it moves."""
+    import numpy as np
+    info = va_video.probe(a.src)
+    fps = 15.0
+    prev = None
+    starts = [0.0]
+    motion = []
+    for i, fr in enumerate(va_video.decode(a.src, fps, 96, 54, fit="pad")):
+        g = va_video.thumb_gray(fr)
+        if prev is not None:
+            d = float(np.abs(g - prev).mean())
+            if d > 28:
+                starts.append(round(i / fps, 2))
+            motion.append(d)
+        prev = g
+    dur = info.get("video_duration", info["duration"])
+    ends = starts[1:] + [dur]
+    print(f"{os.path.basename(a.src)}: {len(starts)} shots")
+    print("  #   start    end   length  motion")
+    for k, (s0, s1) in enumerate(zip(starts, ends), 1):
+        seg = motion[int(s0 * fps):max(int(s0 * fps) + 1, int(s1 * fps) - 1)]
+        mv = float(np.median(seg)) if seg else 0.0
+        if s1 - s0 >= a.min:
+            print(f"  {k:<3} {s0:6.2f} {s1:6.2f}  {s1 - s0:5.2f}s  {mv:5.1f}")
+    print("A clip of N frames with --ramp-avg R needs a shot at least N/30*R seconds long.")
+
+
 def cmd_undo(a):
     d = proj_dir(a)
     hist = sorted(glob.glob(os.path.join(d, ".history", "*.json")))
@@ -876,6 +946,9 @@ def main():
             s.add_argument("--in", dest="inp", type=float, help="second in the source where the clip starts")
             s.add_argument("--until", help="where the clip ends on the edit timeline: seconds, fN, or eN/cN")
             s.add_argument("--speed", type=float, default=None)
+            s.add_argument("--ramp", help="speed curve inside the clip: outin (fast-slow-fast) | inout | in | out")
+            s.add_argument("--ramp-avg", type=float, default=1.5,
+                           help="how much source the ramped clip plays, x its length (1.5 = 50%% more)")
         else:
             s.add_argument("type_or_id", nargs="?")
             s.add_argument("--at", help="seconds, fN frame, or eN/cN")
@@ -887,6 +960,8 @@ def main():
             s.add_argument("--height", type=float, help="fire: how high flames climb (1 = default)")
             s.add_argument("--length", type=float, help="rays: ray length (1 = default)")
             s.add_argument("--color", help="rim: R,G,B")
+            s.add_argument("--curve", help="velocity: outin (fast-slow-fast) | inout | in | out | linear")
+            s.add_argument("--ease", help="hits: punch | smooth | bounce ; push/riser: in | out | inout")
         s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|none")
         s.add_argument("--window", type=float, default=0.25, help="snap search window in seconds")
         s.add_argument("--min", type=float, default=0.0, help="snap only to hits at least this strong")
@@ -934,6 +1009,11 @@ def main():
     s.add_argument("--kick-min", type=float, default=0.85, help="kicks at least this strong get a small punch in drops")
     s.add_argument("--kick-gap", type=int, default=16, help="at least this many frames between kick punches")
     s.set_defaults(fn=cmd_arrange)
+
+    s = sub.add_parser("shots", help="list the shots inside a source video (to pick --in without crossing a cut)")
+    s.add_argument("src")
+    s.add_argument("--min", type=float, default=0.8, help="hide shots shorter than this (s)")
+    s.set_defaults(fn=cmd_shots)
 
     s = sub.add_parser("overview", help="spectrogram of the whole edit with hits, cuts, effects (PNG)")
     s.add_argument("--render", help="also draw how strongly effects change each frame in this render")
