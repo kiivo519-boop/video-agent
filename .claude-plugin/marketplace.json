@@ -1,12 +1,12 @@
 {
   "name": "video-agent-tools",
-  "description": "Плагин video-agent: монтаж эдитов под музыку с проверкой каждой правки",
+  "description": "video-agent plugin: music edits with a frame-by-frame check of every cut and effect",
   "owner": { "name": "kiivo519-boop" },
   "plugins": [
     {
       "name": "video-agent",
       "source": "./",
-      "description": "Эдит под музыку: тайминги, образец, исходники, огонь и обводка, проверка по кадрам"
+      "description": "Music edits: your timings, a sample edit, footage, fire and neon outline, frame-by-frame checks"
     }
   ]
 }
