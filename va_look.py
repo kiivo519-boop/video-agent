@@ -19,7 +19,7 @@ def _txt(img, s, x, y, scale=0.4, col=(255, 255, 255), th=1):
     cv2.putText(img, s, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, col, th, cv2.LINE_AA)
 
 
-def strip(proj, events, center, before, after, tile_w, out_png, wav_path=None, mark_ids=None):
+def strip(proj, events, center, before, after, tile_w, out_png, wav_path=None, mark_ids=None, ctx=None):
     """Render frames [center-before, center+after] with effects, draw them in rows with
     a sound lane under every frame. Returns (text_summary, per_frame_rows)."""
     import cv2
@@ -30,7 +30,7 @@ def strip(proj, events, center, before, after, tile_w, out_png, wav_path=None, m
     total = va_video.total_frames(proj)
     f0 = max(0, center - before)
     f1 = min(total, center + after + 1)
-    frames = [va_video.apply_effects(fr, f0 + k, proj.get("effects", []), fps)
+    frames = [va_video.apply_effects(fr, f0 + k, proj.get("effects", []), fps, ctx)
               for k, fr in enumerate(va_video.FrameSource(proj, tw, th).frames(f0, f1))]
     n = len(frames)
     # sound for this span

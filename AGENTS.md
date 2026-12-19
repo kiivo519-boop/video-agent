@@ -31,6 +31,10 @@
    берёт только сильные бочки. `--shift -1` сдвигает на кадр раньше.
 6. Эффекты: `python va.py -p P fx add drop --at 3.74 --snap drop`, `fx add accent --at 5.4 --snap accent`,
    `fx add strobe --at 5.43 --snap accent --mode black`. Список: `python va.py fx types`.
+   Тяжёлые эффекты (нужен человек в кадре): `fx add fire --at 3.74 --snap drop --to f593 --pulse strong`,
+   `fx add rays --at 5.43 --snap accent --len 12 --s 1.4`, `fx add rim --at 5.43 --snap accent --len 10 --color 80,220,255`,
+   `fx add glow --at f0 --to f112 --pulse kick`, `fx add bgdark --at 3.74 --snap drop --to f593`.
+   Они медленные (около полсекунды на кадр), поэтому сначала смотри `look`, потом `render --preview 480`.
 7. После КАЖДОЙ правки: `python va.py -p P look e1` (или `look c3`, `look 3.74`, `look f112`).
    Открой PNG. Красная рамка = кадр правки. Под каждым кадром полосы звука: красная бочка,
    жёлтая малый, синяя хэты; вертикальная линия = где внутри кадра удар. В таблице смотри,

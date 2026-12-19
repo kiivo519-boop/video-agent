@@ -133,6 +133,11 @@ def hits(p):
     return va_audio.cached_analyze(src, p["fps"], start, dur, os.path.join(p["_dir"], "cache"))
 
 
+def make_ctx(p):
+    import va_fx2
+    return va_fx2.Ctx(hits(p)["events"], os.path.join(p["_dir"], "cache"), p["fps"])
+
+
 def audio_src(p):
     if p.get("music"):
         return p["music"]["path"], float(p["music"].get("start", 0.0))
@@ -285,8 +290,11 @@ def cmd_clip(a):
 
 def cmd_fx(a):
     if a.action == "types":
+        import va_fx2
         for k, (L, h) in va_video.EFFECTS.items():
             print(f"{k:<11} {L:>2} frames  {h}")
+        for k, (L, h) in va_fx2.HEAVY.items():
+            print(f"{k:<11} {L:>2} frames  {h}  [needs --pulse kick|accent|strong to throb on hits]")
         for k, v in va_video.PRESETS.items():
             print(f"{k:<11} preset = {' + '.join(v)}")
         return
@@ -300,17 +308,30 @@ def cmd_fx(a):
             print("No effects. Add one: python va.py fx add drop --at 3.74 --snap drop")
         return
     if a.action == "add":
+        import va_fx2
         types = va_video.PRESETS.get(a.type, [a.type])
         for t in types:
-            if t not in va_video.EFFECTS:
+            if t not in va_video.EFFECTS and t not in va_fx2.HEAVY:
                 sys.exit(f"Unknown effect {t}. See: python va.py fx types")
         f = parse_frame(p, a.at)
         f, e = snap(p, f, a.snap, a.window, a.min)
         f += a.shift
         ids = []
         for t in types:
-            x = {"id": next_id(p, "e", "effects"), "type": t, "frame": f,
-                 "len": a.len or va_video.EFFECTS[t][0], "s": a.s}
+            dflt = (va_video.EFFECTS.get(t) or va_fx2.HEAVY[t])[0]
+            ln = a.len or dflt
+            if a.to:
+                ln = parse_frame(p, a.to) - f
+                if ln <= 0:
+                    sys.exit("--to must be after --at")
+            x = {"id": next_id(p, "e", "effects"), "type": t, "frame": f, "len": ln, "s": a.s}
+            if a.pulse:
+                x["pulse"] = a.pulse
+            for k_ in ("height", "length"):
+                if getattr(a, k_, None):
+                    x[k_] = getattr(a, k_)
+            if a.color:
+                x["color"] = [int(c) for c in a.color.split(",")]
             if a.mode:
                 x["mode"] = a.mode
             if e:
@@ -350,6 +371,10 @@ def cmd_fx(a):
                 e["s"] = a.s
             if a.mode:
                 e["mode"] = a.mode
+            if a.pulse:
+                e["pulse"] = a.pulse
+            if a.to:
+                e["len"] = parse_frame(p, a.to) - e["frame"]
         save(p, f"fx set {a.id}")
         for e in sel:
             print(f"{e['id']}: {e['type']} f{e['frame']} len {e['len']} s={e.get('s')}")
@@ -479,7 +504,7 @@ def cmd_look(a):
     ev = hits(p)["events"]
     os.makedirs(os.path.join(d, "looks"), exist_ok=True)
     stem = os.path.join(d, "looks", f"look_f{center:05d}")
-    rows = va_look.strip(p, ev, center, a.before, a.after, a.width, stem + ".png", stem + ".wav")
+    rows = va_look.strip(p, ev, center, a.before, a.after, a.width, stem + ".png", stem + ".wav", ctx=make_ctx(p))
     fps = p["fps"]
     print(f"Picture: {stem}.png   Sound of this span: {stem}.wav")
     print(f"Frames f{rows[0]['frame']}..f{rows[-1]['frame']} around f{center} ({center / fps:.3f}s), red box = f{center}")
@@ -550,6 +575,7 @@ def cmd_render(a):
     cdir = os.path.join(d, "cache", "chunks")
     os.makedirs(cdir, exist_ok=True)
     parts = []
+    ctx = make_ctx(p)
     start = f0 - f0 % CHUNK
     made = reused = 0
     for c0 in range(start, f1, CHUNK):
@@ -557,7 +583,7 @@ def cmd_render(a):
         key = _chunk_key(p, c0, c1, W, H)
         path = os.path.join(cdir, f"{W}x{H}_{c0:06d}_{key}.mp4")
         if not os.path.exists(path):
-            va_video.render_video_only(p, c0, c1, path, W, H, crf=a.crf)
+            va_video.render_video_only(p, c0, c1, path, W, H, crf=a.crf, ctx=ctx)
             made += 1
             print(f"  rendered f{c0}-f{c1 - 1}", flush=True)
         else:
@@ -673,6 +699,11 @@ def main():
             s.add_argument("--len", type=int, help="length in frames")
             s.add_argument("--s", type=float, default=None, help="strength 0..1.5")
             s.add_argument("--mode", help="strobe: white|black|invert")
+            s.add_argument("--to", help="end of a long effect (seconds or fN), instead of --len")
+            s.add_argument("--pulse", help="throb on hits: kick|accent|snare|strong (heavy effects)")
+            s.add_argument("--height", type=float, help="fire: how high flames climb (1 = default)")
+            s.add_argument("--length", type=float, help="rays: ray length (1 = default)")
+            s.add_argument("--color", help="rim: R,G,B")
         s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|none")
         s.add_argument("--window", type=float, default=0.25, help="snap search window in seconds")
         s.add_argument("--min", type=float, default=0.0, help="snap only to hits at least this strong")

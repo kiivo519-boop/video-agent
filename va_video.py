@@ -160,10 +160,23 @@ def _warp(img, z, rot, dx, dy):
     return cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
 
 
-def apply_effects(img, f, effects, fps):
+HEAVY_ORDER = ["bgdark", "glow", "rays", "fire", "rim"]
+
+
+def apply_effects(img, f, effects, fps, ctx=None):
     """Apply all effects active at timeline frame f. Pure function of (img, f)."""
     import cv2
+    import va_fx2
     out = img
+    active = [e for e in effects if 0 <= f - e["frame"] < e["len"]]
+    heavy = sorted([e for e in active if e["type"] in va_fx2.HEAVY], key=lambda e: HEAVY_ORDER.index(e["type"]))
+    if heavy:
+        if ctx is None:
+            raise RuntimeError("heavy effects need a context (hits + masks)")
+        if any(e["type"] in ("fire", "rim", "bgdark") for e in heavy):
+            ctx.mask(f, img)            # mask from the clean frame, before anything is drawn on it
+        for e in heavy:
+            out = va_fx2.apply(out, e, f - e["frame"], e["len"], fps, f, ctx)
     h, w = img.shape[:2]
     unit = min(w, h) / 720.0
     for e in effects:
@@ -263,7 +276,7 @@ def total_frames(proj):
     return clips[-1]["until"] if clips else 0
 
 
-def render_video_only(proj, f0, f1, out_path, w, h, crf=18, preset="veryfast"):
+def render_video_only(proj, f0, f1, out_path, w, h, crf=18, preset="veryfast", ctx=None):
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                             "-s", f"{w}x{h}", "-r", str(proj["fps"]), "-i", "-",
                             "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-pix_fmt", "yuv420p",
@@ -271,7 +284,7 @@ def render_video_only(proj, f0, f1, out_path, w, h, crf=18, preset="veryfast"):
     effects = proj.get("effects", [])
     n = 0
     for k, fr in enumerate(FrameSource(proj, w, h).frames(f0, f1)):
-        enc.stdin.write(np.ascontiguousarray(apply_effects(fr, f0 + k, effects, proj["fps"])).tobytes())
+        enc.stdin.write(np.ascontiguousarray(apply_effects(fr, f0 + k, effects, proj["fps"], ctx)).tobytes())
         n += 1
     enc.stdin.close()
     if enc.wait() != 0:
