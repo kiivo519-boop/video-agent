@@ -164,6 +164,13 @@ EFFECTS = {
     "photo": (12, "photo card: the frame as a printed photo with a white border over a dark blurred copy "
                   "(--mode left|right|straight tilt). With freeze + flash it is a camera shot: preset snapshot"),
     "viewfinder": (24, "camera viewfinder over the frame: corner brackets, centre cross, blinking REC, thirds"),
+    "text": (36, "kinetic text: --text \"WORD|SECOND LINE\" --font NAME --size 0.12 --reveal letters|words|pop|flicker|fade "
+                 "--on-beats kick --glow R,G,B --style chalk --stroke R,G,B --pos center|top|bottom|x,y"),
+    "matte": (10, "transition through a texture at a cut: --texture ink|smoke|paint|burn|radial|wipe|FILE "
+                  "(old shot held, new one spreads in; put it at the cut: --at c4)"),
+    "liquid": (8, "liquid distortion: the picture flows, strongest in the middle"),
+    "overlay": (30, "a picture (PNG with transparency) or a video on top: --file PATH --blend normal|screen|add|multiply "
+                    "--pos center|x,y --size 0.5 --glow R,G,B"),
     "grid": (8, "the frame tiled 2x2 or 3x3 like a collage wall (--mode 2|3)"),
 }
 PRESETS = {
@@ -193,12 +200,27 @@ def _warp(img, z, rot, dx, dy):
 HEAVY_ORDER = ["bgdark", "glow", "rays", "fire", "rim"]
 
 
+def _dim(dims, f, ramp=3):
+    """Strength factor from qc --fix ranges, eased over a few frames so the fix itself does not blink."""
+    k = 1.0
+    for d0, d1, v in dims:
+        if d0 <= f <= d1:
+            k = min(k, v)
+        elif d0 - ramp < f < d0:
+            k = min(k, v + (1 - v) * (d0 - f) / ramp)
+        elif d1 < f < d1 + ramp:
+            k = min(k, v + (1 - v) * (f - d1) / ramp)
+    return k
+
+
 def apply_effects(img, f, effects, fps, ctx=None):
     """Apply all effects active at timeline frame f. Pure function of (img, f)."""
     import cv2
     import va_fx2
     out = img
     active = [e for e in effects if 0 <= f - e["frame"] < e["len"]]
+    # qc --fix dims an effect only on the frames it found bad
+    active = [dict(e, s=e.get("s", 1.0) * _dim(e["dim"], f)) if e.get("dim") else e for e in active]
     lvl = ctx.level(f) if ctx is not None else 1.0
     if lvl != 1.0:
         # song structure: each part has its own strength (contrast before / after drops)
@@ -269,6 +291,18 @@ def apply_effects(img, f, effects, fps, ctx=None):
             a = min(1.0, s)
             mix = soft * (1 - 0.7 * a) + g3 * 0.7 * a
             out = np.clip(mix * (1 - 0.45 * a), 0, 255).astype(np.uint8)
+        elif t == "text":
+            import va_text
+            out = va_text.draw(out, e, p, L, s, getattr(ctx, "proj", None))
+        elif t == "matte":
+            import va_trans
+            out = va_trans.matte(out, e, p, L, s, getattr(ctx, "proj", None), fps)
+        elif t == "liquid":
+            import va_trans
+            out = va_trans.liquid(out, e, p, L, s, unit)
+        elif t == "overlay":
+            import va_trans
+            out = va_trans.overlay(out, e, p, L, s, fps)
         elif t == "photo":
             out = _photo(out, p, L, s, e.get("mode", "left"), unit)
         elif t == "viewfinder":
@@ -291,6 +325,10 @@ def apply_effects(img, f, effects, fps, ctx=None):
             for k in range(1, n):
                 acc += _warp(out, 1 + 0.025 * k * s * env, 0, 0, 0).astype(np.float32)
             out = (acc / n).astype(np.uint8)
+    proj = getattr(ctx, "proj", None)
+    if proj and proj.get("grade"):
+        import va_grade
+        out = va_grade.apply(out, f, proj["grade"])
     return out
 
 

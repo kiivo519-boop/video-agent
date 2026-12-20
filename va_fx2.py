@@ -113,6 +113,7 @@ class Ctx:
 
     def __init__(self, events, cache_dir, fps, proj=None, raw_masks=False):
         self.fps = fps
+        self.proj = proj
         self.sections = (proj or {}).get("sections") if (proj or {}).get("section_levels", True) else None
         self.masks = MaskCache(cache_dir)
         self.motion_blur = (proj or {}).get("motion_blur", True)

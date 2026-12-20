@@ -18,7 +18,8 @@ import numpy as np
 import va_video
 
 DRAWN_FX = {"fire", "rim", "glow", "rays"}
-GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush", "photo", "viewfinder", "grid"}
+GLOBAL_FX = {"flash", "blackflash", "zoom", "shake", "rgb", "strobe", "invert", "bw", "blur", "push", "riser", "hush", "photo", "viewfinder", "grid",
+             "text", "matte", "liquid", "overlay"}
 WHY = {
     "NO_PERSON": "fire with no person in frame",
     "OFF_PERSON": "fire away from the person (patches not growing from the outline)",
@@ -75,6 +76,9 @@ def run(proj, ctx, video, f_off, verbose=True):
     prev_m = None
     for k, (r, c) in enumerate(zip(rend, clean)):
         f = f_off + k
+        if proj.get("grade"):              # compare like with like: the render is graded too
+            import va_grade
+            c = va_grade.apply(c, f, proj["grade"])
         active = {e["type"] for e in effects if 0 <= f - e["frame"] < e["len"]}
         rf = r.astype(np.int16)
         cf = c.astype(np.int16)

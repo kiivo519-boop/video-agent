@@ -578,6 +578,7 @@ def cmd_fx(a):
                 x["color"] = [int(c) for c in a.color.split(",")]
             if a.mode:
                 x["mode"] = a.mode
+            _fx_extra(p, x, a)
             if e:
                 x["snap"] = f"{e['kind']} {e['t']:.3f}s"
             if a.note:
@@ -628,9 +629,43 @@ def cmd_fx(a):
                 e["ease"] = a.ease
             if a.to:
                 e["len"] = parse_frame(p, a.to) - e["frame"]
+            _fx_extra(p, e, a)
         save(p, f"fx set {a.id}")
         for e in sel:
             print(f"{e['id']}: {e['type']} f{e['frame']} len {e['len']} s={e.get('s')}")
+
+TEXT_KEYS = ("text", "font", "size", "pos", "reveal", "stagger", "glow", "stroke", "style", "track",
+             "texture", "edge", "file", "blend")
+
+
+def _fx_extra(p, x, a):
+    """The new effect options (text, matte, overlay) from the command line into effect x."""
+    for k_ in TEXT_KEYS:
+        v_ = getattr(a, k_, None)
+        if v_ is not None:
+            x[k_] = v_
+    for k_ in ("file", "texture"):
+        if x.get(k_) and (os.path.sep in str(x[k_]) or "/" in str(x[k_]) or os.path.isfile(str(x[k_]))):
+            x[k_] = os.path.abspath(x[k_]) if os.path.exists(x[k_]) else x[k_]
+            if not os.path.exists(x[k_]):
+                sys.exit(f"No file {x[k_]}")
+    if x["type"] == "text":
+        import va_text
+        if not x.get("text"):
+            sys.exit('text needs --text "WORDS"')
+        fpath, note = va_text.find_font(x.get("font"), p, x["text"])
+        if note:
+            print(f"Font: {note}")
+        if getattr(a, "on_beats", None):
+            n = sum(1 for ch in x["text"] if ch.strip() and ch != "|")
+            units = {"letters": n, "flicker": n, "words": len(x["text"].replace("|", " ").split())}.get(
+                x.get("reveal", "letters"), 1)
+            b = va_text.beat_offsets(hits(p)["events"], x["frame"], x["len"], a.on_beats, units)
+            if b:
+                x["beats"] = b
+                x["on_beats"] = a.on_beats
+            else:
+                print(f"No {a.on_beats} hits inside the effect; letters appear evenly instead.")
 
 
 def _plan_items(p):
@@ -827,6 +862,14 @@ def _chunk_key(p, f0, f1, w, h):
     rel["fx"] = [e for e in p.get("effects", []) if e["frame"] < f1 and e["frame"] + e["len"] > f0]
     if p.get("sections") and p.get("section_levels", True):
         rel["sec"] = [s for s in p["sections"] if s["f1"] > f0 and s["f0"] < f1]
+    if p.get("grade"):
+        rel["grade"] = p["grade"]
+    for e in rel["fx"]:
+        for k_ in ("file", "texture"):
+            if e.get(k_) and os.path.isfile(str(e[k_])):
+                st = os.stat(e[k_])
+                rel.setdefault("files", []).append([e[k_], st.st_size, int(st.st_mtime)])
+    rel["fxv"] = 3
     return hashlib.sha1(json.dumps(rel, sort_keys=True, default=str).encode()).hexdigest()[:10]
 
 
@@ -919,8 +962,22 @@ def cmd_qc(a):
     out = os.path.join(d, "looks", f"qc_{os.path.splitext(os.path.basename(video))[0]}.png")
     if va_qc.sheet(p, ctx, video, f_off, mos, out):
         print(f"\nPicture of the worst frame of each moment: {out}")
-    print("Fix: the cutout track already fades fire/rim/bgdark where the cutout is unreliable (gate). "
-          "For what is left, lower or cut the effect there: python va.py fx set eN --s 0.5, or split it with --to.")
+    if mos and a.fix:
+        fixed = []
+        for mo in mos:
+            f0, f1 = mo["f0"] - 2, mo["f1"] + 2
+            for e in p.get("effects", []):
+                if e["type"] in va_qc.DRAWN_FX | {"bgdark"} and e["frame"] <= f1 and e["frame"] + e["len"] > f0:
+                    e.setdefault("dim", []).append([f0, f1, a.dim])
+                    fixed.append(f"{e['id']} f{f0}-f{f1}")
+        save(p, f"qc --fix: {', '.join(fixed)}")
+        print(f"\nFixed: lowered to {int(a.dim * 100)}% only on those frames (eased in and out): {', '.join(fixed)}.")
+        print("Re-render just those pieces, then run qc again:")
+        for mo in mos:
+            print(f"  python va.py render --from f{max(0, mo['f0'] - 5)} --to f{mo['f1'] + 6}")
+    elif mos:
+        print("\nThese frames are not to be left as they are. Fix them: python va.py qc --fix (lowers the effect only on "
+              "these frames), or fx set eN --s 0.5 / split. If a fix would hurt the look, ask the person with the times.")
 
 
 def cmd_sections(a):
@@ -1574,6 +1631,136 @@ def cmd_density(a):
               f"real ideas: photo cards, freeze, grid, viewfinder, neon, fire.")
 
 
+def cmd_grade(a):
+    import va_grade
+    d = proj_dir(a)
+    p = load(d)
+    g = dict(p.get("grade") or {})
+    if a.action == "off":
+        p.pop("grade", None)
+        save(p, "grade off")
+        print("Grade off.")
+        return
+    if a.action == "match":
+        if not a.ref:
+            sys.exit("grade match REFERENCE.mp4")
+        print(f"Reading the colours of {os.path.basename(a.ref)} ...", flush=True)
+        g["match"] = va_grade.lab_stats(a.ref)
+        g["match"]["from"] = os.path.basename(a.ref)
+        g.setdefault("strength", 0.7)
+    if a.action in ("set", "match"):
+        for k_ in ("preset", "strength", "grain", "vignette", "bars"):
+            v_ = getattr(a, k_, None)
+            if v_ is not None:
+                g[k_] = v_
+        if g.get("preset") and g["preset"] not in va_grade.PRESETS:
+            sys.exit(f"Presets: {', '.join(va_grade.PRESETS)}")
+        p["grade"] = g
+        save(p, f"grade {a.action} {g}")
+    g = p.get("grade")
+    if not g:
+        print("No grade. Try: grade set --preset noir-red --grain 0.3 --vignette 0.4, or grade match REF.mp4")
+        return
+    print("Grade (applied to every frame in look and render): " + ", ".join(
+        f"{k}={v}" for k, v in g.items() if k != "match") + (f", colours from {g['match'].get('from')}" if g.get("match") else ""))
+    print("Check it: python va.py look f100 (and a few other places: dark, bright, skin)")
+
+
+def cmd_ref(a):
+    """Break a reference edit down for the agent: contact sheets, palette, grain, vignette, cuts vs soft
+    transitions. The agent looks at the sheets and fills in the four categories."""
+    import cv2
+    import numpy as np
+    import va_grade
+    d = proj_dir(a)
+    info = va_video.probe(a.video)
+    fps = info.get("fps", 30.0)
+    dur = info.get("video_duration", info["duration"])
+    os.makedirs(os.path.join(d, "looks"), exist_ok=True)
+    stem = os.path.splitext(os.path.basename(a.video))[0]
+    w = 320
+    h = max(2, int(round(w * info["height"] / info["width"] / 2)) * 2)
+    # sheet every N seconds
+    tiles = []
+    for k, fr in enumerate(va_video.decode(a.video, 1.0 / a.every, w, h, fit="pad")):
+        t = k * a.every
+        im = cv2.cvtColor(fr, cv2.COLOR_RGB2BGR).copy()
+        cv2.putText(im, f"{int(t // 60)}:{t % 60:04.1f}", (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+                    cv2.LINE_AA)
+        tiles.append(im)
+    cols = 5
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    sheet = np.vstack([np.hstack(tiles[i:i + cols]) for i in range(0, len(tiles), cols)])
+    pal = va_grade.palette(a.video)
+    sw = np.zeros((40, sheet.shape[1], 3), np.uint8)
+    x = 0
+    for (r, g_, b), share in pal:
+        x2 = x + int(share * sheet.shape[1])
+        sw[:, x:x2] = (b, g_, r)
+        x = x2
+    out = os.path.join(d, "looks", f"ref_{stem}.png")
+    va_video.imwrite(out, np.vstack([sw, sheet]))
+    # cuts, soft transitions, grain, vignette, bars
+    stats, _ = va_video.frame_stats(a.video, fps)
+    cuts, flashes = va_video.detect_cuts(stats)
+    cutset = {c["frame"] for c in cuts}
+    dd = np.array([s_["diff"] for s_ in stats])
+    soft = 0
+    i = 1
+    while i < len(dd) - 6:
+        win = dd[i:i + 6]
+        if all(x_ > 4 for x_ in win) and not any(j in cutset for j in range(i, i + 6)) and win.sum() > 60:
+            soft += 1
+            i += 8
+        else:
+            i += 1
+    grain, vig, bars = [], [], []
+    for fr in va_video.decode(a.video, 0.5, 480, max(2, int(round(480 * info["height"] / info["width"] / 2)) * 2), fit="pad"):
+        g_ = cv2.cvtColor(fr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        if g_.mean() < 10:
+            continue
+        hp = g_ - cv2.GaussianBlur(g_, (0, 0), 2)
+        flat = cv2.GaussianBlur(np.abs(cv2.Laplacian(cv2.GaussianBlur(g_, (0, 0), 3), cv2.CV_32F)), (0, 0), 3) < 1.0
+        if flat.mean() > 0.05:
+            grain.append(float(hp[flat].std()))
+        hh, ww = g_.shape
+        c = g_[hh // 3:2 * hh // 3, ww // 3:2 * ww // 3].mean()
+        corners = np.mean([g_[:hh // 6, :ww // 6].mean(), g_[:hh // 6, -ww // 6:].mean(),
+                           g_[-hh // 6:, :ww // 6].mean(), g_[-hh // 6:, -ww // 6:].mean()])
+        vig.append(float(1 - corners / max(1.0, c)))
+        rows = g_.mean(1)
+        top = int(np.argmax(rows > 12)) if (rows > 12).any() else 0
+        bars.append(top / hh)
+    print(f"Reference {os.path.basename(a.video)}: {info['width']}x{info['height']}, {fps:g} fps, {dur:.1f} s")
+    print(f"  sheet (one frame every {a.every:g} s, palette on top): {out}")
+    print(f"  hard cuts {len(cuts)} ({60 * len(cuts) / max(1, dur):.0f}/min), soft or textured transitions ~{soft}, "
+          f"flashes {len(flashes)}")
+    print("  palette: " + ", ".join(f"#{r:02x}{g_:02x}{b:02x} {int(s_ * 100)}%" for (r, g_, b), s_ in pal))
+    if grain:
+        gm = float(np.median(grain))
+        print(f"  grain: {gm:.1f} ({'strong' if gm > 4 else 'some' if gm > 2 else 'little'}) -> grade set --grain "
+              f"{min(0.6, round(gm / 10, 2))}")
+    if vig:
+        vm = float(np.median(vig))
+        print(f"  vignette: {vm:.2f} -> grade set --vignette {max(0.0, min(0.5, round(vm, 2)))}")
+    if bars and np.median(bars) > 0.03:
+        ratio = info["width"] / (info["height"] * (1 - 2 * float(np.median(bars))))
+        print(f"  black bars top and bottom: like {ratio:.2f}:1 -> grade set --bars {ratio:.2f}")
+    print("  colours as a grade for your edit: python va.py grade match \"" + a.video + "\"")
+    print("""
+Now open the sheet and write the breakdown in NOTES.md, four categories, and for each: what the reference
+does, what you can make with the tool and the materials you have, what you need from the person:
+  1. Graphics and inserts not in the footage (art, symbols, clocks, logos, fan art): overlay --file,
+     still + photo/grid; need PNGs from the person (assets/) when they are drawn art.
+  2. Text: words, font, how they appear -> fx add text (--font, --reveal, --on-beats, --glow, --style chalk);
+     a special font goes in assets/fonts.
+  3. Transitions through textures (ink, smoke, paint, liquid) -> fx add matte --texture ..., fx add liquid;
+     real ink/smoke videos in assets/ look better than the built-in ones.
+  4. Colour: palette, grain, vignette, bars -> grade match / grade set.
+Tell the person plainly which parts you can reproduce and which need their files.""")
+
+
 def cmd_commons(a):
     import va_assets
     d = proj_dir(a)
@@ -1740,6 +1927,22 @@ def main():
             s.add_argument("--color", help="rim: R,G,B")
             s.add_argument("--curve", help="velocity: outin (fast-slow-fast) | inout | in | out | linear")
             s.add_argument("--ease", help="hits: punch | smooth | bounce ; push/riser: in | out | inout")
+            s.add_argument("--text", help="text: the words; | starts a new line")
+            s.add_argument("--font", help="text: font name (impact, arial, georgia...) or a .ttf/.otf file")
+            s.add_argument("--size", type=float, help="text: letter height as a share of the frame height (0.12); "
+                                                      "overlay: share of the frame (1 = fits)")
+            s.add_argument("--pos", help="text/overlay: center | top | bottom | x,y (0..1)")
+            s.add_argument("--reveal", help="text: letters | words | pop | flicker | fade")
+            s.add_argument("--on-beats", help="text: each letter/word appears on the next kick|snare|any|strong")
+            s.add_argument("--stagger", type=float, help="text: frames between letters when not on beats (2)")
+            s.add_argument("--glow", help="text/overlay: glow colour R,G,B")
+            s.add_argument("--stroke", help="text: outline colour R,G,B")
+            s.add_argument("--style", help="text: chalk (rough hand-drawn look)")
+            s.add_argument("--track", type=float, help="text: letter spacing (0.08)")
+            s.add_argument("--texture", help="matte: ink|smoke|paint|burn|radial|wipe or a picture/video file")
+            s.add_argument("--edge", help="matte: colour of the spreading edge R,G,B")
+            s.add_argument("--file", help="overlay: picture or video file")
+            s.add_argument("--blend", help="overlay: normal | screen | add | multiply")
         s.add_argument("--snap", default=None, help="kick|snare|accent|drop|beat|onset|any|strong|mark|none")
         s.add_argument("--window", type=float, default=0.25, help="snap search window in seconds")
         s.add_argument("--min", type=float, default=0.0, help="snap only to hits at least this strong")
@@ -1770,6 +1973,8 @@ def main():
     s.add_argument("video", nargs="?", help="a render of this project (default: the newest in renders/)")
     s.add_argument("--start-frame", type=int)
     s.add_argument("--json", action="store_true")
+    s.add_argument("--fix", action="store_true", help="lower fire/rim/glow/rays/bgdark only on the bad frames")
+    s.add_argument("--dim", type=float, default=0.35, help="strength left on bad frames with --fix (0.35)")
     s.set_defaults(fn=cmd_qc)
 
     s = sub.add_parser("sections", help="song parts: intro, verse, build, drop, break, outro, each with its effect level")
@@ -1862,6 +2067,21 @@ def main():
     s.add_argument("--assets", action="store_true", help="only the asset folders (look there first)")
     s.add_argument("--top", type=int, default=12)
     s.set_defaults(fn=cmd_find)
+
+    s = sub.add_parser("grade", help="colour of the whole edit: palette, grain, vignette, cinema bars")
+    s.add_argument("action", nargs="?", default="show", choices=["set", "match", "show", "off"])
+    s.add_argument("ref", nargs="?", help="for match: a reference edit")
+    s.add_argument("--preset", help="noir-red | teal-orange | cold | warm | bw | none")
+    s.add_argument("--strength", type=float)
+    s.add_argument("--grain", type=float, help="0..1 (0.3 is visible film grain)")
+    s.add_argument("--vignette", type=float, help="0..1 (0.4 darkens the corners)")
+    s.add_argument("--bars", type=float, help="cinema bars to this ratio, e.g. 2.35 (only for landscape frames)")
+    s.set_defaults(fn=cmd_grade)
+
+    s = sub.add_parser("ref", help="break a reference edit down: sheet, palette, grain, vignette, cuts and soft transitions")
+    s.add_argument("video")
+    s.add_argument("--every", type=float, default=2.0, help="seconds between frames on the sheet")
+    s.set_defaults(fn=cmd_ref)
 
     s = sub.add_parser("density", help="beats with no visual move (only a cut or nothing), per song part")
     s.add_argument("--min", type=float, default=0.5, help="kick/snare strength that counts as a beat")

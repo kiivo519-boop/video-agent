@@ -5,3 +5,4 @@ soundfile
 scipy
 mediapipe   # only for fire / rim / bgdark (person cutout)
 onnxruntime # only for find "description" (search footage by words)
+pillow      # text (fonts)

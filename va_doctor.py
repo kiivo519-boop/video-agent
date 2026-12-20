@@ -31,6 +31,7 @@ LIBS = [
     ("librosa", "librosa", "поиск ударов в музыке", True),
     ("cv2", "opencv-python", "кадры, склейки, эффекты", True),
     ("mediapipe", "mediapipe", "огонь, лучи, обводка вокруг человека (без него работает всё остальное)", False),
+    ("PIL", "pillow", "анимированный текст (fx add text)", False),
     ("onnxruntime", "onnxruntime", "поиск кадров по описанию (find \"...\"); без него find ищет по фильтрам", False),
 ]
 
